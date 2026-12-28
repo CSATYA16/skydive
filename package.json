@@ -11,6 +11,7 @@
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --outfile=dist-server/server.mjs --packages=external",
     "build:dmg": "npm run build && npm run build:server && electron-builder --mac dmg",
+    "build:win": "npm run build && npm run build:server && electron-builder --win nsis",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server release server.js",
@@ -39,21 +40,6 @@
       "!**/owner_voiceprint.json",
       "!release/**"
     ],
-    "extraResources": [
-      {
-        "from": "mac_bridge",
-        "to": "mac_bridge",
-        "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/test_*.py",
-          "!models/kws/**",
-          "!**/*.env",
-          "!**/.env*",
-          "!**/owner_voiceprint.json"
-        ]
-      }
-    ],
     "mac": {
       "category": "public.app-category.productivity",
       "icon": "build/icon.png",
@@ -61,6 +47,21 @@
       "hardenedRuntime": false,
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
+      "extraResources": [
+        {
+          "from": "mac_bridge",
+          "to": "mac_bridge",
+          "filter": [
+            "**/*",
+            "!**/__pycache__/**",
+            "!**/test_*.py",
+            "!models/kws/**",
+            "!**/*.env",
+            "!**/.env*",
+            "!**/owner_voiceprint.json"
+          ]
+        }
+      ],
       "target": [
         {
           "target": "dmg",
@@ -81,6 +82,29 @@
         "NSScreenCaptureUsageDescription": "Skydive uses screen capture for live visual guidance, OCR snapping, and exact callout overlays.",
         "NSAccessibilityUsageDescription": "Skydive needs Accessibility access to circle Dock and Menu Bar items precisely and run approved actions."
       }
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "win_bridge",
+          "to": "win_bridge",
+          "filter": [
+            "**/*",
+            "!**/__pycache__/**",
+            "!**/*.env",
+            "!**/.env*",
+            "!**/owner_voiceprint.json"
+          ]
+        }
+      ],
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
     },
     "dmg": {
       "title": "Skydive",

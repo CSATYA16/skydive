@@ -21,7 +21,7 @@ const path = require("node:path");
 const UPDATE_ZIP_PATH = "/tmp/skydive-update.zip";
 const UPDATE_EXTRACT_DIR = "/tmp/skydive-new";
 const TARGET_APP_PATH = "/Applications/Skydive.app";
-const DEFAULT_UPDATE_REPO = ""; // Set "owner/repo" or add "repository" to package.json.
+const DEFAULT_UPDATE_REPO = "CSATYA16/skydive";
 
 function parseRepoSlug(raw) {
   if (!raw) return null;

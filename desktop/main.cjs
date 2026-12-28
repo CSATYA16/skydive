@@ -9,7 +9,7 @@ const {
   nativeImage,
   screen,
 } = require("electron");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
@@ -91,6 +91,21 @@ function waitForHealth(port, timeoutMs = 15000) {
 }
 
 function resolvePythonBin(bridgeDir) {
+  if (process.platform === "win32") {
+    const winCandidates = [
+      path.join(bridgeDir, ".venv", "Scripts", "python.exe"),
+      path.join(bridgeDir, "venv", "Scripts", "python.exe"),
+      "python",
+      "py",
+    ];
+    for (const bin of winCandidates) {
+      if (bin === "python" || bin === "py" || fs.existsSync(bin)) {
+        return bin;
+      }
+    }
+    return "python";
+  }
+
   const candidates = [
     path.join(bridgeDir, ".venv", "bin", "python"),
     path.join(bridgeDir, ".venv", "bin", "python3"),
@@ -107,15 +122,17 @@ function resolvePythonBin(bridgeDir) {
 }
 
 function spawnDaemon() {
-  const bridgeDir = path.join(getResourcesRoot(), "mac_bridge");
+  const bridgeFolder = process.platform === "win32" ? "win_bridge" : "mac_bridge";
+  const bridgeLabel = process.platform === "win32" ? "Windows Bridge" : "Mac Bridge";
+  const bridgeDir = path.join(getResourcesRoot(), bridgeFolder);
   const daemonPath = path.join(bridgeDir, "daemon.py");
   if (!fs.existsSync(daemonPath)) {
-    console.warn("[desktop] mac_bridge/daemon.py not found at", daemonPath);
+    console.warn(`[desktop] ${bridgeFolder}/daemon.py not found at`, daemonPath);
     return;
   }
 
   const pyBin = resolvePythonBin(bridgeDir);
-  console.log("[desktop] Starting Mac Bridge daemon:", pyBin, daemonPath);
+  console.log(`[desktop] Starting ${bridgeLabel} daemon:`, pyBin, daemonPath);
   daemonProc = spawn(pyBin, [daemonPath], {
     cwd: bridgeDir,
     env: {
@@ -128,7 +145,7 @@ function spawnDaemon() {
   daemonProc.stdout.on("data", (d) => process.stdout.write(`[daemon] ${d}`));
   daemonProc.stderr.on("data", (d) => process.stderr.write(`[daemon] ${d}`));
   daemonProc.on("exit", (code, sig) => {
-    console.log(`[desktop] Mac Bridge exited (code=${code}, signal=${sig})`);
+    console.log(`[desktop] ${bridgeLabel} exited (code=${code}, signal=${sig})`);
     daemonProc = null;
   });
 }
@@ -190,12 +207,13 @@ function createOverlayWindow() {
   const { x, y, width, height } = primaryDisplay.bounds;
   const { topInset, orbTop } = computeOrbTopOffset(primaryDisplay);
 
+  const isMac = process.platform === "darwin";
   const win = new BrowserWindow({
     x,
     y,
     width,
     height,
-    type: "panel",
+    ...(isMac ? { type: "panel", enableLargerThanScreen: true } : {}),
     hasShadow: false,
     transparent: true,
     frame: false,
@@ -206,7 +224,6 @@ function createOverlayWindow() {
     closable: false,
     focusable: false,
     skipTaskbar: true,
-    enableLargerThanScreen: true,
     backgroundColor: "#00000000",
     webPreferences: {
       preload: preloadJs,
@@ -218,7 +235,9 @@ function createOverlayWindow() {
 
   win.setIgnoreMouseEvents(true);
   win.setAlwaysOnTop(true, "screen-saver", 1);
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  if (isMac) {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
   win.setBounds({ x, y, width, height });
 
   win.loadFile(indexHtml, {
@@ -247,7 +266,9 @@ function resizeOverlayToPrimaryDisplay() {
   overlayWindow.setBounds({ x, y, width, height });
   overlayWindow.setIgnoreMouseEvents(true);
   overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
-  overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  if (process.platform === "darwin") {
+    overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
   forwardToOverlay({ type: "display_metrics", topInset, orbTop });
 }
 
@@ -336,6 +357,7 @@ function sendTrayWakeToggle() {
 }
 
 function createMainWindow(port) {
+  const isMac = process.platform === "darwin";
   const iconPath = path.join(getAppRoot(), "overlay", "skydive-logo.png");
   const win = new BrowserWindow({
     width: 1180,
@@ -343,8 +365,8 @@ function createMainWindow(port) {
     minWidth: 820,
     minHeight: 560,
     title: "Skydive",
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 16, y: 20 },
+    titleBarStyle: isMac ? "hiddenInset" : "default",
+    ...(isMac ? { trafficLightPosition: { x: 16, y: 20 } } : {}),
     backgroundColor: "#06080f",
     show: false,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
@@ -355,11 +377,13 @@ function createMainWindow(port) {
     },
   });
 
-  win.webContents.on("dom-ready", () => {
-    win.webContents
-      .executeJavaScript("document.documentElement.classList.add('is-electron-mac')")
-      .catch(() => undefined);
-  });
+  if (isMac) {
+    win.webContents.on("dom-ready", () => {
+      win.webContents
+        .executeJavaScript("document.documentElement.classList.add('is-electron-mac')")
+        .catch(() => undefined);
+    });
+  }
 
   win.once("ready-to-show", () => {
     win.show();
@@ -478,8 +502,26 @@ function stopChildrenAndExit() {
 
   const procs = [
     { proc: serverProc, name: "server" },
-    { proc: daemonProc, name: "mac_bridge daemon" },
+    { proc: daemonProc, name: process.platform === "win32" ? "win_bridge daemon" : "mac_bridge daemon" },
   ].filter((item) => item.proc && item.proc.exitCode === null);
+
+  if (process.platform === "win32") {
+    for (const { proc, name } of procs) {
+      try {
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        console.log(`[desktop] Terminated ${name} tree (pid=${proc.pid})`);
+      } catch {
+        // Ignore already exited.
+      }
+    }
+    process.exit(0);
+    return;
+  }
 
   for (const { proc, name } of procs) {
     try {
