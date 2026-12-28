@@ -415,10 +415,7 @@ function rebuildTrayMenu() {
     {
       label: "Quit Skydive",
       accelerator: "CmdOrCtrl+Q",
-      click: () => {
-        isQuitting = true;
-        app.quit();
-      },
+      click: () => quitSkydive(),
     },
   ]);
   tray.setContextMenu(menu);
@@ -436,21 +433,150 @@ function createTray() {
   rebuildTrayMenu();
 }
 
-function killChild(proc, name) {
-  if (!proc || proc.killed) return;
-  try {
-    proc.kill("SIGTERM");
-    setTimeout(() => {
-      try {
-        if (!proc.killed) proc.kill("SIGKILL");
-      } catch {
-        // Ignore already exited.
-      }
-    }, 1500);
-    console.log(`[desktop] Stopped ${name}`);
-  } catch {
-    // Ignore teardown errors.
+let isForceExiting = false;
+
+function stopChildrenAndExit() {
+  if (isForceExiting) return;
+  isForceExiting = true;
+  isQuitting = true;
+
+  if (overlayReconnectTimer) {
+    clearTimeout(overlayReconnectTimer);
+    overlayReconnectTimer = null;
   }
+  for (const sock of [overlaySocket, controlSocket]) {
+    if (sock) {
+      try {
+        sock.removeAllListeners();
+        sock.terminate();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+  overlaySocket = null;
+  controlSocket = null;
+
+  // Destroy the non-closable overlay window so it can never block macOS quit.
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    try {
+      overlayWindow.setClosable(true);
+      overlayWindow.destroy();
+    } catch {
+      // Ignore teardown errors.
+    }
+    overlayWindow = null;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.destroy();
+    } catch {
+      // Ignore teardown errors.
+    }
+    mainWindow = null;
+  }
+
+  const procs = [
+    { proc: serverProc, name: "server" },
+    { proc: daemonProc, name: "mac_bridge daemon" },
+  ].filter((item) => item.proc && item.proc.exitCode === null);
+
+  for (const { proc, name } of procs) {
+    try {
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
+      proc.kill("SIGTERM");
+      console.log(`[desktop] Sent SIGTERM to ${name} (pid=${proc.pid})`);
+    } catch {
+      // Ignore already exited.
+    }
+  }
+
+  if (procs.length === 0) {
+    process.exit(0);
+    return;
+  }
+
+  const startedAt = Date.now();
+  const checkTimer = setInterval(() => {
+    const stillAlive = procs.filter(
+      ({ proc }) => proc && proc.exitCode === null && proc.signalCode === null,
+    );
+    if (stillAlive.length === 0) {
+      clearInterval(checkTimer);
+      process.exit(0);
+      return;
+    }
+    if (Date.now() - startedAt >= 800) {
+      clearInterval(checkTimer);
+      for (const { proc, name } of stillAlive) {
+        try {
+          proc.kill("SIGKILL");
+          console.log(`[desktop] Force-killed ${name} (pid=${proc.pid})`);
+        } catch {
+          // Ignore already exited.
+        }
+      }
+      process.exit(0);
+    }
+  }, 50);
+  checkTimer.unref?.();
+}
+
+function quitSkydive() {
+  isQuitting = true;
+  stopChildrenAndExit();
+}
+
+function createAppMenu() {
+  const isMac = process.platform === "darwin";
+  const template = [
+    ...(isMac
+      ? [
+          {
+            label: "Skydive",
+            submenu: [
+              { role: "about", label: "About Skydive" },
+              {
+                label: "Check for Updates...",
+                click: () => void runInteractiveUpdateCheck(),
+              },
+              { type: "separator" },
+              { role: "hide" },
+              { role: "hideOthers" },
+              { role: "unhide" },
+              { type: "separator" },
+              {
+                label: "Quit Skydive",
+                accelerator: "Command+Q",
+                click: () => quitSkydive(),
+              },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "Window",
+      submenu: [
+        { label: "Open Skydive", click: () => showMainWindow() },
+        { role: "minimize" },
+        { role: "close" },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 let latestUpdateInfo = null;
@@ -541,6 +667,7 @@ if (!gotLock) {
 
     createOverlayWindow();
     connectOverlayWebSocket();
+    createAppMenu();
     createMainWindow(activePort);
     createTray();
 
@@ -553,29 +680,17 @@ if (!gotLock) {
 
   app.on("activate", () => showMainWindow());
 
-  app.on("before-quit", () => {
+  app.on("window-all-closed", () => {
+    if (isQuitting) {
+      stopChildrenAndExit();
+    }
+  });
+
+  app.on("before-quit", (event) => {
     isQuitting = true;
-    if (overlayReconnectTimer) {
-      clearTimeout(overlayReconnectTimer);
-      overlayReconnectTimer = null;
+    if (!isForceExiting) {
+      event.preventDefault();
+      stopChildrenAndExit();
     }
-    if (overlaySocket) {
-      try {
-        overlaySocket.close();
-      } catch {
-        // Ignore.
-      }
-      overlaySocket = null;
-    }
-    if (controlSocket) {
-      try {
-        controlSocket.close();
-      } catch {
-        // Ignore.
-      }
-      controlSocket = null;
-    }
-    killChild(serverProc, "server");
-    killChild(daemonProc, "mac_bridge daemon");
   });
 }

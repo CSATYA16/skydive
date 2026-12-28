@@ -1,10 +1,11 @@
 {
   "name": "skydive",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "main": "desktop/main.cjs",
   "description": "Skydive — Native macOS Gemini Live vision & voice copilot",
+  "repository": "https://github.com/CSATYA16/skydive",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
