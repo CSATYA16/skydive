@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';"
+    />
+    <title>Skydive Overlay</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        pointer-events: none;
+        user-select: none;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      #root {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+      }
+
+      #svg-layer {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        overflow: visible;
+      }
+
+      .annotation-node {
+        position: fixed;
+        transition: opacity 320ms ease, transform 320ms ease;
+      }
+
+      .annotation-node.exiting {
+        opacity: 0 !important;
+        transform: scale(0.94);
+      }
+
+      @keyframes ringEnter {
+        0% {
+          opacity: 0;
+          transform: translate(-50%, -50%) scale(0.7);
+        }
+        100% {
+          opacity: 1;
+          transform: translate(-50%, -50%) scale(1);
+        }
+      }
+
+      @keyframes ringRipple {
+        0% {
+          opacity: 0.9;
+          transform: translate(-50%, -50%) scale(0.85);
+        }
+        100% {
+          opacity: 0;
+          transform: translate(-50%, -50%) scale(2.1);
+        }
+      }
+
+      @keyframes labelFloat {
+        0% {
+          opacity: 0;
+          transform: translateY(6px) scale(0.96);
+        }
+        100% {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+      }
+
+      @keyframes topCenterFloat {
+        0% {
+          opacity: 0;
+          transform: translateX(-50%) translateY(-6px) scale(0.96);
+        }
+        100% {
+          opacity: 1;
+          transform: translateX(-50%) translateY(0) scale(1);
+        }
+      }
+
+      .ring-wrap {
+        position: fixed;
+        transform: translate(-50%, -50%);
+        animation: ringEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      }
+
+      .ring-ripple {
+        position: fixed;
+        left: 0;
+        top: 0;
+        width: 58px;
+        height: 58px;
+        border-radius: 9999px;
+        border: 2px solid rgba(56, 189, 248, 0.8);
+        animation: ringRipple 1.6s ease-out infinite;
+      }
+
+      .ring-core {
+        position: fixed;
+        left: 0;
+        top: 0;
+        width: 52px;
+        height: 52px;
+        transform: translate(-50%, -50%);
+        border-radius: 9999px;
+        border: 2.5px solid #7dd3fc;
+        background: rgba(56, 189, 248, 0.12);
+        box-shadow: 0 0 28px rgba(56, 189, 248, 0.65), inset 0 0 14px rgba(56, 189, 248, 0.25);
+      }
+
+      .ring-dot {
+        position: fixed;
+        left: 0;
+        top: 0;
+        width: 10px;
+        height: 10px;
+        transform: translate(-50%, -50%);
+        border-radius: 9999px;
+        background: #e0f2fe;
+        box-shadow: 0 0 14px rgba(224, 242, 254, 0.95);
+      }
+
+      .label-pill {
+        position: fixed;
+        max-width: 268px;
+        padding: 7px 12px;
+        border-radius: 13px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(13, 18, 30, 0.76);
+        color: #f4f7fc;
+        font-size: 12.5px;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+        line-height: 1.32;
+        box-shadow: 0 14px 38px rgba(2, 6, 23, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        backdrop-filter: blur(26px) saturate(165%);
+        -webkit-backdrop-filter: blur(26px) saturate(165%);
+        animation: labelFloat 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      }
+
+      .label-pill.callout-pin {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 13px 7px 8px;
+        border-radius: 9999px;
+      }
+
+      .label-pill.callout-pin.no-step {
+        padding-left: 12px;
+      }
+
+      .callout-step-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        background: linear-gradient(145deg, #38bdf8, #2563eb);
+        color: #f8fafc;
+        font-size: 11px;
+        font-weight: 700;
+        box-shadow: 0 0 14px rgba(56, 189, 248, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+      }
+
+      .callout-copy {
+        min-width: 0;
+      }
+
+      .callout-title {
+        display: block;
+        color: #f8fafc;
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.25;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 210px;
+      }
+
+      .label-pill.exiting {
+        opacity: 0 !important;
+        transform: translateX(-50%) translateY(-6px) scale(0.96) !important;
+        transition: opacity 220ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+      }
+
+      .label-coords {
+        display: block;
+        margin-top: 2px;
+        font-family: "SF Mono", ui-monospace, Menlo, monospace;
+        font-size: 10px;
+        color: rgba(125, 211, 252, 0.85);
+      }
+
+      .label-pill.top-center-pill {
+        left: 50%;
+        transform: translateX(-50%);
+        animation: topCenterFloat 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      }
+
+      /* Floating 48x48 Skydive Logo Orb centered directly underneath the camera notch */
+      #skydive-orb {
+        position: fixed;
+        left: 50%;
+        top: var(--skydive-orb-top, 44px);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0;
+        pointer-events: none;
+        will-change: transform, opacity;
+        backface-visibility: hidden;
+        -webkit-backface-visibility: hidden;
+        opacity: 0;
+        visibility: hidden;
+        transform: translateX(-50%) scale(0.7);
+        transition: opacity 280ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 280ms, top 200ms ease;
+      }
+
+      #skydive-orb.visible {
+        opacity: 1;
+        visibility: visible;
+        transform: translateX(-50%) scale(1);
+        transition: opacity 280ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s, top 200ms ease;
+      }
+
+      #skydive-orb-core {
+        position: relative;
+        width: 48px;
+        height: 48px;
+        border-radius: 9999px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        will-change: transform;
+        backface-visibility: hidden;
+        -webkit-backface-visibility: hidden;
+        transition: width 220ms ease, height 220ms ease;
+      }
+
+      #skydive-orb-img {
+        width: 48px;
+        height: 48px;
+        border-radius: 9999px;
+        object-fit: cover;
+        display: block;
+        position: relative;
+        z-index: 2;
+        box-shadow: 0 6px 22px rgba(0, 0, 0, 0.65);
+        transition: width 220ms ease, height 220ms ease;
+      }
+
+      /* Sleeping/standby hides the orb completely; awake states display crisp 48x48 */
+
+      #skydive-orb-bloom,
+      #skydive-orb-ring,
+      #skydive-orb-arc,
+      .orb-wave {
+        position: absolute;
+        inset: -4px;
+        border-radius: 9999px;
+        pointer-events: none;
+        opacity: 0;
+      }
+
+      /* Soft-edge Apple Intelligence glow halo behind the 48x48 orb */
+      #skydive-orb-bloom {
+        inset: -9px;
+        filter: blur(9px);
+        background: conic-gradient(
+          from 0deg,
+          rgba(34, 211, 238, 0.78),
+          rgba(59, 130, 246, 0.65),
+          rgba(129, 140, 248, 0.55),
+          rgba(56, 189, 248, 0.8),
+          rgba(34, 211, 238, 0.78)
+        );
+        transition: opacity 280ms ease;
+      }
+
+      /* Listening: soft Apple Intelligence bloom + breathing cyan rim */
+      #skydive-orb.state-listening #skydive-orb-bloom {
+        opacity: 0.75;
+        animation: orbSpin 6s linear infinite, orbBreathe 2.1s ease-in-out infinite;
+      }
+      #skydive-orb.state-listening #skydive-orb-ring {
+        opacity: 1;
+        border: 2px solid rgba(125, 211, 252, 0.9);
+        box-shadow: 0 0 18px rgba(34, 211, 238, 0.68), inset 0 0 10px rgba(34, 211, 238, 0.25);
+        animation: orbBreathe 2.1s ease-in-out infinite;
+      }
+
+      /* Working: spinning luminous cyan/cobalt orbital arc */
+      #skydive-orb.state-working #skydive-orb-bloom {
+        opacity: 0.55;
+        animation: orbSpin 2.4s linear infinite;
+      }
+      #skydive-orb.state-working #skydive-orb-arc {
+        opacity: 1;
+        inset: -5px;
+        border: 2px solid rgba(255, 255, 255, 0.14);
+        border-top-color: #7dd3fc;
+        border-right-color: #60a5fa;
+        box-shadow: 0 0 16px rgba(56, 189, 248, 0.52);
+        animation: orbSpin 0.95s linear infinite;
+      }
+
+      /* Speaking: soft bloom + pulsing cyan ripples */
+      #skydive-orb.state-speaking #skydive-orb-bloom {
+        opacity: 0.9;
+        animation: orbSpin 3.6s linear infinite, orbBreathe 1.4s ease-in-out infinite;
+      }
+      #skydive-orb.state-speaking .orb-wave {
+        opacity: 1;
+        border: 1.5px solid rgba(125, 211, 252, 0.78);
+        animation: orbWave 1.45s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+      }
+      #skydive-orb.state-speaking .orb-wave.delay {
+        animation-delay: 0.72s;
+      }
+
+      /* Stopped: brief crimson flash on Double-Esc kill switch */
+      #skydive-orb.state-stopped #skydive-orb-ring {
+        opacity: 1;
+        border: 2.5px solid #fb7185;
+        box-shadow: 0 0 24px rgba(244, 63, 94, 0.9);
+        animation: orbStopFlash 0.45s ease-in-out 2;
+      }
+
+      #skydive-orb-label {
+        margin-top: 7px;
+        max-width: 220px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        padding: 4px 11px;
+        border-radius: 9999px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(15, 20, 32, 0.72);
+        color: #f4f7fc;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1.25;
+        letter-spacing: -0.005em;
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        backdrop-filter: blur(24px) saturate(160%);
+        -webkit-backdrop-filter: blur(24px) saturate(160%);
+        display: none;
+        text-align: center;
+      }
+
+      #skydive-orb-label.visible {
+        display: inline-block;
+      }
+
+      #skydive-orb.state-stopped #skydive-orb-label {
+        border-color: rgba(251, 113, 133, 0.6);
+        color: #ffe4e6;
+      }
+
+      @keyframes orbBreathe {
+        0%, 100% { transform: scale(0.98); opacity: 0.72; }
+        50% { transform: scale(1.1); opacity: 1; }
+      }
+
+      @keyframes orbSpin {
+        to { transform: rotate(360deg); }
+      }
+
+      @keyframes orbWave {
+        0% { transform: scale(0.95); opacity: 0.9; }
+        100% { transform: scale(1.52); opacity: 0; }
+      }
+
+      @keyframes orbStopFlash {
+        0%, 100% { opacity: 0.25; }
+        50% { opacity: 1; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <svg id="svg-layer"></svg>
+      <div id="dom-layer"></div>
+      <div id="skydive-orb" aria-hidden="true">
+        <div id="skydive-orb-core">
+          <div id="skydive-orb-bloom"></div>
+          <div class="orb-wave"></div>
+          <div class="orb-wave delay"></div>
+          <div id="skydive-orb-ring"></div>
+          <div id="skydive-orb-arc"></div>
+          <img id="skydive-orb-img" src="./skydive-logo.png" alt="Skydive" />
+        </div>
+        <span id="skydive-orb-label"></span>
+      </div>
+    </div>
+    <script src="./renderer.js"></script>
+  </body>
+</html>

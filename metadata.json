@@ -1,0 +1,6 @@
+{
+  "name": "Skydive for macOS",
+  "description": "Real-time macOS computer-use and visual guidance copilot powered by Gemini 4 Live.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

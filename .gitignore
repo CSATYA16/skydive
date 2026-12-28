@@ -1,0 +1,22 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Secrets & local state
+.env
+.env.*
+owner_voiceprint.json
+
+# Build & local caches
+node_modules/
+dist/
+dist-server/
+release/
+mac_bridge/.venv/
+mac_bridge/__pycache__/
+mac_bridge/models/

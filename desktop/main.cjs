@@ -1,0 +1,581 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  dialog,
+  ipcMain,
+  nativeImage,
+  screen,
+} = require("electron");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+const WebSocket = require("ws");
+const { checkForUpdates, downloadAndInstallUpdate } = require("./updater.cjs");
+
+const BRIDGE_PORT = Number(process.env.SKYDIVE_BRIDGE_PORT || 8765);
+const OVERLAY_WS_URL = `ws://127.0.0.1:${BRIDGE_PORT}/overlay`;
+const APP_WS_URL = `ws://127.0.0.1:${BRIDGE_PORT}`;
+const PREFERRED_PORT = Number(process.env.PORT || 3000);
+const RECONNECT_DELAY_MS = 1500;
+
+let mainWindow = null;
+let overlayWindow = null;
+let tray = null;
+let serverProc = null;
+let daemonProc = null;
+let overlaySocket = null;
+let controlSocket = null;
+let overlayReconnectTimer = null;
+let activePort = PREFERRED_PORT;
+let overlayPaused = false;
+let wakeListening = false;
+let isQuitting = false;
+
+function getAppRoot() {
+  return app.isPackaged ? app.getAppPath() : path.resolve(__dirname, "..");
+}
+
+function getResourcesRoot() {
+  return app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..");
+}
+
+function findAvailablePort(preferred) {
+  return new Promise((resolve) => {
+    const tryPort = (port) => {
+      const server = net.createServer();
+      server.once("error", () => {
+        if (port !== 0) tryPort(0);
+        else resolve(preferred);
+      });
+      server.once("listening", () => {
+        const addr = server.address();
+        const chosen = typeof addr === "object" && addr ? addr.port : preferred;
+        server.close(() => resolve(chosen));
+      });
+      server.listen(port, "127.0.0.1");
+    };
+    tryPort(preferred);
+  });
+}
+
+function waitForHealth(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const probe = () => {
+      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+        res.resume();
+        if (res.statusCode && res.statusCode < 500) {
+          resolve();
+        } else if (Date.now() < deadline) {
+          setTimeout(probe, 200);
+        } else {
+          reject(new Error(`Server health check returned ${res.statusCode}`));
+        }
+      });
+      req.on("error", () => {
+        if (Date.now() < deadline && !isQuitting) {
+          setTimeout(probe, 200);
+        } else {
+          reject(new Error("Timed out waiting for Skydive backend server."));
+        }
+      });
+    };
+    probe();
+  });
+}
+
+function resolvePythonBin(bridgeDir) {
+  const candidates = [
+    path.join(bridgeDir, ".venv", "bin", "python"),
+    path.join(bridgeDir, ".venv", "bin", "python3"),
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "python3",
+  ];
+  for (const bin of candidates) {
+    if (bin === "python3" || fs.existsSync(bin)) {
+      return bin;
+    }
+  }
+  return "python3";
+}
+
+function spawnDaemon() {
+  const bridgeDir = path.join(getResourcesRoot(), "mac_bridge");
+  const daemonPath = path.join(bridgeDir, "daemon.py");
+  if (!fs.existsSync(daemonPath)) {
+    console.warn("[desktop] mac_bridge/daemon.py not found at", daemonPath);
+    return;
+  }
+
+  const pyBin = resolvePythonBin(bridgeDir);
+  console.log("[desktop] Starting Mac Bridge daemon:", pyBin, daemonPath);
+  daemonProc = spawn(pyBin, [daemonPath], {
+    cwd: bridgeDir,
+    env: {
+      ...process.env,
+      PYTHONUNBUFFERED: "1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  daemonProc.stdout.on("data", (d) => process.stdout.write(`[daemon] ${d}`));
+  daemonProc.stderr.on("data", (d) => process.stderr.write(`[daemon] ${d}`));
+  daemonProc.on("exit", (code, sig) => {
+    console.log(`[desktop] Mac Bridge exited (code=${code}, signal=${sig})`);
+    daemonProc = null;
+  });
+}
+
+function spawnServer(port) {
+  const appRoot = getAppRoot();
+  const bundledServer = path.join(appRoot, "dist-server", "server.mjs");
+  const userSkydiveEnv = path.join(os.homedir(), ".skydive", ".env");
+
+  if (!fs.existsSync(bundledServer)) {
+    console.error("[desktop] Bundled server not found at", bundledServer);
+    return;
+  }
+
+  console.log(`[desktop] Starting Skydive server on http://127.0.0.1:${port}`);
+  serverProc = spawn(process.execPath, [bundledServer], {
+    cwd: appRoot,
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      NODE_ENV: "production",
+      PORT: String(port),
+      SKYDIVE_APP_ROOT: appRoot,
+      SKYDIVE_USER_ENV: userSkydiveEnv,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  serverProc.stdout.on("data", (d) => process.stdout.write(`[server] ${d}`));
+  serverProc.stderr.on("data", (d) => process.stderr.write(`[server] ${d}`));
+  serverProc.on("exit", (code, sig) => {
+    console.log(`[desktop] Server exited (code=${code}, signal=${sig})`);
+    serverProc = null;
+  });
+}
+
+function computeOrbTopOffset(primaryDisplay) {
+  const { bounds, workArea } = primaryDisplay;
+  const topInset = Math.max(0, workArea.y - bounds.y);
+  const orbTop = topInset > 0 ? topInset + 6 : 38;
+  return { topInset, orbTop };
+}
+
+function forwardToOverlay(payload) {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  overlayWindow.webContents.send("overlay-event", payload);
+}
+
+function createOverlayWindow() {
+  const overlayDir = path.join(getAppRoot(), "overlay");
+  const indexHtml = path.join(overlayDir, "index.html");
+  const preloadJs = path.join(overlayDir, "preload.js");
+  if (!fs.existsSync(indexHtml)) {
+    console.warn("[desktop] overlay/index.html missing at", indexHtml);
+    return;
+  }
+
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const { x, y, width, height } = primaryDisplay.bounds;
+  const { topInset, orbTop } = computeOrbTopOffset(primaryDisplay);
+
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    type: "panel",
+    hasShadow: false,
+    transparent: true,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    focusable: false,
+    skipTaskbar: true,
+    enableLargerThanScreen: true,
+    backgroundColor: "#00000000",
+    webPreferences: {
+      preload: preloadJs,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  win.setIgnoreMouseEvents(true);
+  win.setAlwaysOnTop(true, "screen-saver", 1);
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setBounds({ x, y, width, height });
+
+  win.loadFile(indexHtml, {
+    query: { topInset: String(topInset), orbTop: String(orbTop) },
+  });
+
+  win.webContents.once("did-finish-load", () => {
+    if (!win.isDestroyed()) {
+      win.setBounds({ x, y, width, height });
+      forwardToOverlay({ type: "display_metrics", topInset, orbTop });
+    }
+  });
+
+  win.on("closed", () => {
+    if (overlayWindow === win) overlayWindow = null;
+  });
+
+  overlayWindow = win;
+}
+
+function resizeOverlayToPrimaryDisplay() {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const { x, y, width, height } = primaryDisplay.bounds;
+  const { topInset, orbTop } = computeOrbTopOffset(primaryDisplay);
+  overlayWindow.setBounds({ x, y, width, height });
+  overlayWindow.setIgnoreMouseEvents(true);
+  overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
+  overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  forwardToOverlay({ type: "display_metrics", topInset, orbTop });
+}
+
+function scheduleOverlayReconnect() {
+  if (isQuitting || overlayReconnectTimer) return;
+  overlayReconnectTimer = setTimeout(() => {
+    overlayReconnectTimer = null;
+    connectOverlayWebSocket();
+  }, RECONNECT_DELAY_MS);
+}
+
+function connectOverlayWebSocket() {
+  if (isQuitting) return;
+  if (overlaySocket) {
+    try {
+      overlaySocket.removeAllListeners();
+      overlaySocket.close();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    overlaySocket = null;
+  }
+
+  let ws;
+  try {
+    ws = new WebSocket(OVERLAY_WS_URL);
+  } catch {
+    scheduleOverlayReconnect();
+    return;
+  }
+  overlaySocket = ws;
+
+  ws.on("message", (raw) => {
+    if (overlayPaused) return;
+    try {
+      const msg = JSON.parse(raw.toString());
+      if (msg && typeof msg === "object") {
+        forwardToOverlay(msg);
+      }
+    } catch {
+      // Ignore malformed messages.
+    }
+  });
+
+  ws.on("close", () => {
+    if (overlaySocket === ws) {
+      overlaySocket = null;
+      if (!isQuitting) scheduleOverlayReconnect();
+    }
+  });
+
+  ws.on("error", () => {
+    // Handled by close reconnect.
+  });
+}
+
+function sendTrayWakeToggle() {
+  wakeListening = !wakeListening;
+  const mode = wakeListening ? "listen" : "off";
+  const send = (ws) => {
+    try {
+      ws.send(JSON.stringify({ type: "wake_mode", mode }));
+    } catch {
+      // Ignore send failure.
+    }
+  };
+
+  if (controlSocket && controlSocket.readyState === WebSocket.OPEN) {
+    send(controlSocket);
+  } else {
+    try {
+      const ws = new WebSocket(APP_WS_URL);
+      controlSocket = ws;
+      ws.on("open", () => send(ws));
+      ws.on("close", () => {
+        if (controlSocket === ws) controlSocket = null;
+      });
+      ws.on("error", () => {
+        if (controlSocket === ws) controlSocket = null;
+      });
+    } catch {
+      // Ignore connection error.
+    }
+  }
+  rebuildTrayMenu();
+}
+
+function createMainWindow(port) {
+  const iconPath = path.join(getAppRoot(), "overlay", "skydive-logo.png");
+  const win = new BrowserWindow({
+    width: 1180,
+    height: 760,
+    minWidth: 820,
+    minHeight: 560,
+    title: "Skydive",
+    titleBarStyle: "hiddenInset",
+    trafficLightPosition: { x: 16, y: 20 },
+    backgroundColor: "#06080f",
+    show: false,
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.webContents.on("dom-ready", () => {
+    win.webContents
+      .executeJavaScript("document.documentElement.classList.add('is-electron-mac')")
+      .catch(() => undefined);
+  });
+
+  win.once("ready-to-show", () => {
+    win.show();
+  });
+
+  win.on("close", (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
+
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
+  win.loadURL(`http://127.0.0.1:${port}`);
+  mainWindow = win;
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow(activePort);
+  } else {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
+
+function rebuildTrayMenu() {
+  if (!tray) return;
+  const menu = Menu.buildFromTemplate([
+    { label: "Open Skydive", click: () => showMainWindow() },
+    { label: "Check for Updates...", click: () => void runInteractiveUpdateCheck() },
+    { type: "separator" },
+    {
+      label: wakeListening ? "Stop Wake Listening" : "Start Wake Listening",
+      click: () => sendTrayWakeToggle(),
+    },
+    {
+      label: overlayPaused ? "Resume Overlay" : "Pause Overlay",
+      click: () => {
+        overlayPaused = !overlayPaused;
+        if (overlayWindow && !overlayWindow.isDestroyed()) {
+          if (overlayPaused) overlayWindow.hide();
+          else overlayWindow.showInactive();
+        }
+        rebuildTrayMenu();
+      },
+    },
+    { type: "separator" },
+    {
+      label: "Quit Skydive",
+      accelerator: "CmdOrCtrl+Q",
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  const logoPath = path.join(getAppRoot(), "overlay", "skydive-logo.png");
+  let image = nativeImage.createEmpty();
+  if (fs.existsSync(logoPath)) {
+    image = nativeImage.createFromPath(logoPath).resize({ width: 18, height: 18 });
+  }
+  tray = new Tray(image);
+  tray.setToolTip("Skydive — macOS Copilot");
+  tray.on("click", () => showMainWindow());
+  rebuildTrayMenu();
+}
+
+function killChild(proc, name) {
+  if (!proc || proc.killed) return;
+  try {
+    proc.kill("SIGTERM");
+    setTimeout(() => {
+      try {
+        if (!proc.killed) proc.kill("SIGKILL");
+      } catch {
+        // Ignore already exited.
+      }
+    }, 1500);
+    console.log(`[desktop] Stopped ${name}`);
+  } catch {
+    // Ignore teardown errors.
+  }
+}
+
+let latestUpdateInfo = null;
+
+async function runSilentUpdateCheck() {
+  const result = await checkForUpdates(app.getVersion(), getAppRoot());
+  if (result.updateAvailable && mainWindow && !mainWindow.isDestroyed()) {
+    latestUpdateInfo = result;
+    mainWindow.webContents.send("updater:available", result);
+  }
+  return result;
+}
+
+async function runInteractiveUpdateCheck() {
+  const result = await checkForUpdates(app.getVersion(), getAppRoot());
+  if (!result.configured) {
+    await dialog.showMessageBox({
+      type: "info",
+      title: "Updates Not Configured",
+      message: "GitHub Releases repository is not configured yet.",
+      detail: 'Add a "repository" field to package.json (or set SKYDIVE_UPDATE_REPO) to enable automatic updates.',
+    });
+    return;
+  }
+  if (result.error) {
+    await dialog.showMessageBox({
+      type: "warning",
+      title: "Update Check Failed",
+      message: "Could not check for updates right now.",
+      detail: result.error,
+    });
+    return;
+  }
+  if (result.updateAvailable) {
+    latestUpdateInfo = result;
+    showMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("updater:available", result);
+    }
+    return;
+  }
+  await dialog.showMessageBox({
+    type: "info",
+    title: "You're Up to Date",
+    message: `Skydive v${result.currentVersion} is the latest version.`,
+  });
+}
+
+function registerUpdaterIpc() {
+  ipcMain.handle("updater:check", async () => {
+    const res = await checkForUpdates(app.getVersion(), getAppRoot());
+    if (res.updateAvailable) latestUpdateInfo = res;
+    return res;
+  });
+
+  ipcMain.handle("updater:download-and-install", async (_event, rawUrl) => {
+    const url = typeof rawUrl === "string" && rawUrl ? rawUrl : latestUpdateInfo?.downloadUrl;
+    const outcome = await downloadAndInstallUpdate(url, process.pid, (pct) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("updater:progress", pct);
+      }
+    });
+    if (outcome.started) {
+      isQuitting = true;
+      setTimeout(() => app.quit(), 150);
+    }
+    return outcome;
+  });
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => showMainWindow());
+
+  app.whenReady().then(async () => {
+    registerUpdaterIpc();
+    activePort = await findAvailablePort(PREFERRED_PORT);
+    spawnDaemon();
+    spawnServer(activePort);
+
+    try {
+      await waitForHealth(activePort, 15000);
+    } catch (err) {
+      console.error("[desktop] Backend readiness warning:", err.message);
+    }
+
+    createOverlayWindow();
+    connectOverlayWebSocket();
+    createMainWindow(activePort);
+    createTray();
+
+    setTimeout(() => void runSilentUpdateCheck(), 5000);
+
+    screen.on("display-metrics-changed", resizeOverlayToPrimaryDisplay);
+    screen.on("display-added", resizeOverlayToPrimaryDisplay);
+    screen.on("display-removed", resizeOverlayToPrimaryDisplay);
+  });
+
+  app.on("activate", () => showMainWindow());
+
+  app.on("before-quit", () => {
+    isQuitting = true;
+    if (overlayReconnectTimer) {
+      clearTimeout(overlayReconnectTimer);
+      overlayReconnectTimer = null;
+    }
+    if (overlaySocket) {
+      try {
+        overlaySocket.close();
+      } catch {
+        // Ignore.
+      }
+      overlaySocket = null;
+    }
+    if (controlSocket) {
+      try {
+        controlSocket.close();
+      } catch {
+        // Ignore.
+      }
+      controlSocket = null;
+    }
+    killChild(serverProc, "server");
+    killChild(daemonProc, "mac_bridge daemon");
+  });
+}
