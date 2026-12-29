@@ -362,8 +362,14 @@ export default function App() {
   const isMicMutedRef = useRef(isMicMuted);
   const pendingTextQueueRef = useRef<string[]>([]);
   const activeAssistantIdRef = useRef<string | null>(null);
+  const activeAssistantTextRef = useRef<string>("");
   const activeUserIdRef = useRef<string | null>(null);
   const accumulatedUserTextRef = useRef<string>("");
+  const pendingTranscriptFlushRef = useRef<{
+    assistant?: { id: string; text: string; timestamp: number };
+    user?: { id: string; text: string; timestamp: number };
+  }>({});
+  const transcriptFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wakeEnabledRef = useRef(wakeEnabled);
   const wakeTriggerHandlerRef = useRef<
@@ -780,11 +786,48 @@ export default function App() {
     [],
   );
 
+  const flushPendingTranscripts = useCallback(() => {
+    if (transcriptFlushTimerRef.current) {
+      clearTimeout(transcriptFlushTimerRef.current);
+      transcriptFlushTimerRef.current = null;
+    }
+    const batch = pendingTranscriptFlushRef.current;
+    const assistantPatch = batch.assistant;
+    const userPatch = batch.user;
+    if (!assistantPatch && !userPatch) return;
+    pendingTranscriptFlushRef.current = {};
+
+    setTranscripts((prev) => {
+      let next = prev;
+      const upsert = (entry: { id: string; role: "assistant" | "user"; text: string; timestamp: number }) => {
+        const idx = next.findIndex((item) => item.id === entry.id);
+        if (idx === -1) {
+          next = [...next, entry].slice(-120);
+        } else {
+          const copy = next === prev ? [...next] : next;
+          copy[idx] = { ...copy[idx], text: entry.text, timestamp: entry.timestamp };
+          next = copy;
+        }
+      };
+      if (userPatch) upsert({ ...userPatch, role: "user" });
+      if (assistantPatch) upsert({ ...assistantPatch, role: "assistant" });
+      return next;
+    });
+  }, []);
+
+  const scheduleTranscriptFlush = useCallback(() => {
+    if (transcriptFlushTimerRef.current) return;
+    transcriptFlushTimerRef.current = setTimeout(() => {
+      transcriptFlushTimerRef.current = null;
+      flushPendingTranscripts();
+    }, 50);
+  }, [flushPendingTranscripts]);
+
   // Resend the current orb state once whenever Bridge WebSocket connects/reconnects.
   useEffect(() => {
     if (bridgeStatus !== "connected") return;
     lastSentOrbStateRef.current = null;
-    const speaker = activeProfileRef.current?.preferredAddress || activeProfileRef.current?.name;
+    const speaker = accountProfileRef.current.display_name?.trim() || undefined;
     const toolName = activeOrbToolRef.current;
     if (isStoppedRef.current) return;
     if (toolName) {
@@ -817,7 +860,7 @@ export default function App() {
       emitSkydiveState(
         "working",
         tool.replace(/_/g, " "),
-        activeProfileRef.current?.preferredAddress || activeProfileRef.current?.name,
+        accountProfileRef.current.display_name?.trim() || undefined,
       );
       const result = await bridge.executeTool(id, tool, args);
       if (activeOrbToolRef.current === tool) {
@@ -1025,7 +1068,7 @@ export default function App() {
           timestamp: Date.now(),
         });
         activeOrbToolRef.current = "send_email";
-        emitSkydiveState("working", "drafting email", activeProfileRef.current?.preferredAddress || activeProfileRef.current?.name);
+        emitSkydiveState("working", "drafting email", accountProfileRef.current.display_name?.trim() || undefined);
 
         void (async () => {
           const p1 = await bridge.executeTool(id, "send_email", args);
@@ -1520,8 +1563,14 @@ export default function App() {
   const stopLiveSession = useCallback(
     async (options?: { keepAudioContext?: boolean }) => {
       stopFrameCaptureLoop();
+      if (transcriptFlushTimerRef.current) {
+        clearTimeout(transcriptFlushTimerRef.current);
+        transcriptFlushTimerRef.current = null;
+      }
+      pendingTranscriptFlushRef.current = {};
       captureActiveRef.current = false;
       activeAssistantIdRef.current = null;
+      activeAssistantTextRef.current = "";
       activeUserIdRef.current = null;
       accumulatedUserTextRef.current = "";
       activeOrbToolRef.current = null;
@@ -1734,17 +1783,21 @@ export default function App() {
         }
 
         if (msg.type === "interrupted") {
+          flushPendingTranscripts();
           audioEngineRef.current?.interruptPlayback();
           latencyTrackerRef.current.clearPending();
           activeAssistantIdRef.current = null;
+          activeAssistantTextRef.current = "";
           accumulatedUserTextRef.current = "";
           triggerEngineRef.current?.resetPhraseTurn();
           return;
         }
 
         if (msg.type === "turn_complete") {
+          flushPendingTranscripts();
           latencyTrackerRef.current.clearPending();
           activeAssistantIdRef.current = null;
+          activeAssistantTextRef.current = "";
           activeUserIdRef.current = null;
           accumulatedUserTextRef.current = "";
           triggerEngineRef.current?.resetPhraseTurn();
@@ -1775,43 +1828,25 @@ export default function App() {
               );
             }
             activeUserIdRef.current = null;
-            const currentId = activeAssistantIdRef.current;
-            if (currentId) {
-              setTranscripts((prev) => {
-                const idx = prev.findIndex((item) => item.id === currentId);
-                if (idx === -1) {
-                  const created: TranscriptEntry = {
-                    id: currentId,
-                    role: "assistant",
-                    text: trimmed,
-                    timestamp: now,
-                  };
-                  return [...prev, created].slice(-120);
-                }
-                const target = prev[idx];
-                const spacer =
-                  target.text.endsWith(" ") || rawChunk.startsWith(" ") || /^[,.;!?]/.test(trimmed)
-                    ? ""
-                    : " ";
-                const next = [...prev];
-                next[idx] = {
-                  ...target,
-                  text: `${target.text}${spacer}${trimmed}`,
-                  timestamp: now,
-                };
-                return next;
-              });
-            } else {
-              const newId = `tr_a_${now}_${Math.random().toString(36).slice(2, 6)}`;
-              activeAssistantIdRef.current = newId;
-              const created: TranscriptEntry = {
-                id: newId,
-                role: "assistant",
-                text: trimmed,
-                timestamp: now,
-              };
-              setTranscripts((prev) => [...prev, created].slice(-120));
+            let currentId = activeAssistantIdRef.current;
+            if (!currentId) {
+              currentId = `tr_a_${now}_${Math.random().toString(36).slice(2, 6)}`;
+              activeAssistantIdRef.current = currentId;
+              activeAssistantTextRef.current = "";
             }
+            const prevA = activeAssistantTextRef.current;
+            const spacer =
+              !prevA || prevA.endsWith(" ") || rawChunk.startsWith(" ") || /^[,.;!?]/.test(trimmed)
+                ? ""
+                : " ";
+            const fullAssistantText = `${prevA}${spacer}${trimmed}`.trim();
+            activeAssistantTextRef.current = fullAssistantText;
+            pendingTranscriptFlushRef.current.assistant = {
+              id: currentId,
+              text: fullAssistantText,
+              timestamp: now,
+            };
+            scheduleTranscriptFlush();
           } else {
             // Accumulate user turn text synchronously (outside batched setState) so partial
             // streaming chunks form the full phrase immediately without React render lag.
@@ -1867,38 +1902,17 @@ export default function App() {
               triggerEngineRef.current?.resetPhraseTurn();
             }, 1500);
 
-            const currentUserId = activeUserIdRef.current;
-            if (currentUserId) {
-              setTranscripts((prev) => {
-                const idx = prev.findIndex((item) => item.id === currentUserId);
-                if (idx === -1) {
-                  const created: TranscriptEntry = {
-                    id: currentUserId,
-                    role: "user",
-                    text: fullTurnText,
-                    timestamp: now,
-                  };
-                  return [...prev, created].slice(-120);
-                }
-                const next = [...prev];
-                next[idx] = {
-                  ...prev[idx],
-                  text: fullTurnText,
-                  timestamp: now,
-                };
-                return next;
-              });
-            } else {
-              const newId = `tr_u_${now}_${Math.random().toString(36).slice(2, 6)}`;
-              activeUserIdRef.current = newId;
-              const created: TranscriptEntry = {
-                id: newId,
-                role: "user",
-                text: fullTurnText,
-                timestamp: now,
-              };
-              setTranscripts((prev) => [...prev, created].slice(-120));
+            let currentUserId = activeUserIdRef.current;
+            if (!currentUserId) {
+              currentUserId = `tr_u_${now}_${Math.random().toString(36).slice(2, 6)}`;
+              activeUserIdRef.current = currentUserId;
             }
+            pendingTranscriptFlushRef.current.user = {
+              id: currentUserId,
+              text: fullTurnText,
+              timestamp: now,
+            };
+            scheduleTranscriptFlush();
           }
           return;
         }
@@ -1979,7 +1993,7 @@ export default function App() {
       const label = isGuest ? "Guest · Guide Only" : undefined;
       const speakerLabel = isGuest
         ? "Guest"
-        : activeProfileRef.current?.preferredAddress || activeProfileRef.current?.name;
+        : accountProfileRef.current.display_name?.trim() || undefined;
       playWakeChime(audioEngineRef.current?.getOutputContext());
       emitSkydiveState("listening", label, speakerLabel, { force: true });
       isMicMutedRef.current = false;
@@ -2049,7 +2063,7 @@ export default function App() {
   // and mirror the same smooth state onto the center-stage hero orb.
   useEffect(() => {
     const timer = setInterval(() => {
-      const speaker = activeProfileRef.current?.preferredAddress || activeProfileRef.current?.name;
+      const speaker = accountProfileRef.current.display_name?.trim() || undefined;
       const toolName = activeOrbToolRef.current;
 
       if (isStoppedRef.current) {
@@ -3152,12 +3166,12 @@ export default function App() {
         }}
       />
 
-      {/* Minimal In-App Update Toast (Electron GitHub Releases Updater) */}
+      {/* Minimal In-App Update Toast (Electron GitHub Releases Updater — top-right, clear of bottom dock) */}
       {availableUpdate && (
         <div
           role="status"
           data-testid="update-toast"
-          className="liquid-glass skydive-float-in fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-full border-cyan-300/30 px-4 py-2 text-xs text-slate-100"
+          className="liquid-glass skydive-float-in fixed right-5 top-[68px] z-50 flex items-center gap-3 rounded-full border-cyan-300/30 px-4 py-2 text-xs text-slate-100"
         >
           <span className="h-2 w-2 rounded-full bg-cyan-300 shadow-[0_0_8px_rgba(56,189,248,0.9)]" aria-hidden="true" />
           <span className="font-medium whitespace-nowrap">

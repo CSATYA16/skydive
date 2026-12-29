@@ -4,10 +4,12 @@ const {
   BrowserWindow,
   Menu,
   Tray,
+  desktopCapturer,
   dialog,
   ipcMain,
   nativeImage,
   screen,
+  session,
 } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -696,6 +698,40 @@ if (!gotLock) {
   app.on("second-instance", () => showMainWindow());
 
   app.whenReady().then(async () => {
+    // Enable native Electron screen sharing (getDisplayMedia) and media permissions.
+    if (session?.defaultSession) {
+      session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+        if (permission === "media" || permission === "display-capture") {
+          return true;
+        }
+        return false;
+      });
+      session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+        callback(permission === "media" || permission === "display-capture");
+      });
+      session.defaultSession.setDisplayMediaRequestHandler(
+        async (_request, callback) => {
+          try {
+            const sources = await desktopCapturer.getSources({
+              types: ["screen", "window"],
+              thumbnailSize: { width: 1, height: 1 },
+            });
+            const primaryScreen =
+              sources.find((s) => s.id.startsWith("screen:")) || sources[0];
+            if (primaryScreen) {
+              callback({ video: primaryScreen });
+            } else {
+              callback({});
+            }
+          } catch (err) {
+            console.warn("[desktop] Display media capture error:", err?.message || err);
+            callback({});
+          }
+        },
+        { useSystemPicker: false },
+      );
+    }
+
     registerUpdaterIpc();
     activePort = await findAvailablePort(PREFERRED_PORT);
     spawnDaemon();

@@ -6,8 +6,8 @@ import {
 } from "../utils/audio";
 import { SpeechActivityTracker } from "../utils/latency";
 
-// 640 samples at 16 kHz = 40 ms raw PCM16 packets (low latency with minimal JSON overhead).
-const CHUNK_SAMPLES_16K = 640;
+// 320 samples at 16 kHz = 20 ms raw PCM16 packets for minimal capture latency.
+const CHUNK_SAMPLES_16K = 320;
 
 const WORKLET_PROCESSOR_SOURCE = `
 class SkydivePcmProcessor extends AudioWorkletProcessor {
@@ -72,7 +72,7 @@ export class LiveAudioEngine {
     startThreshold: 0.12,
     endThreshold: 0.06,
     minStartFrames: 2,
-    silenceDurationMs: 500,
+    silenceDurationMs: 380,
   });
 
   // Exposed numeric refs read at 60fps by the waveform canvas without triggering React re-renders.
@@ -232,8 +232,8 @@ export class LiveAudioEngine {
       }
     }
 
-    // Minimal fallback buffer (512 samples = 32ms at 16 kHz) if AudioWorklet is unsupported.
-    const processor = inputCtx.createScriptProcessor(512, 1, 1);
+    // Minimal fallback buffer (256 samples = 16ms at 16 kHz) if AudioWorklet is unsupported.
+    const processor = inputCtx.createScriptProcessor(256, 1, 1);
     processor.onaudioprocess = (event) => {
       const floatSamples = event.inputBuffer.getChannelData(0);
       const rms = computeRmsLevel(floatSamples);
@@ -283,9 +283,12 @@ export class LiveAudioEngine {
     source.buffer = audioBuffer;
     source.connect(ctx.destination);
 
-    // Zero pre-buffering: play the very first chunk immediately at ctx.currentTime.
+    // Zero pre-buffering: play first chunk immediately and clamp excess buffer drift (>350ms).
     const now = ctx.currentTime;
-    const startAt = this.nextStartTime < now ? now : this.nextStartTime;
+    const startAt =
+      this.nextStartTime < now || this.nextStartTime - now > 0.35
+        ? now
+        : this.nextStartTime;
     this.nextStartTime = startAt + audioBuffer.duration;
 
     this.activeSources.add(source);
