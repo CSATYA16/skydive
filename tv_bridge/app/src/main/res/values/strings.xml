@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skydive TV</string>
+    <string name="accessibility_service_label">Skydive TV Copilot Bridge</string>
+    <string name="accessibility_service_description">Allows Skydive TV to inspect the active TV app and execute D-pad and media playback commands.</string>
+</resources>
