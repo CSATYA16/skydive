@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skydive</string>
+    <string name="accessibility_service_label">Skydive Copilot Bridge</string>
+    <string name="accessibility_service_description">Allows Skydive to read active window labels and perform approved actions like clicking, scrolling, Home, Back, and opening apps.</string>
+</resources>
