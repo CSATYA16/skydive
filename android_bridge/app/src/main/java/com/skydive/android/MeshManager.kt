@@ -34,7 +34,6 @@ class MeshManager(private val context: Context, private val port: Int) {
     var pairingPin: String = generatePin()
         private set
 
-    @Volatile
     var clipboardSyncEnabled: Boolean
         get() = prefs.getBoolean(KEY_CLIPBOARD_ENABLED, true)
         set(value) {
