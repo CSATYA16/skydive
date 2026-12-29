@@ -7,6 +7,7 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -24,15 +25,17 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.accessibility.AccessibilityManager
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -40,32 +43,34 @@ import androidx.core.content.ContextCompat
 import java.util.Locale
 
 /**
- * Mac-parity, standalone dark obsidian UI for Skydive TV on Google TV / Onida firmware.
- * Features an animated pulsing central Skydive Orb, Wake Word toggle, Voice + TTS,
- * D-pad focus highlights, Quick Command chips, and optional Accessibility/Vision badges.
+ * Clean 1080p (960dp x 540dp) Obsidian TV UI for Skydive TV with zero clipping.
+ *  - Primary voice input uses RecognizerIntent.ACTION_RECOGNIZE_SPEECH (Katniss / BT remote mic).
+ *  - Single source of truth for Wake Word toggle, Orb state, and transcript label.
+ *  - Real ic_skydive_logo asset inside the pulsing center Orb and header brand.
+ *  - Accurate Accessibility check (strictly OPTIONAL for Google TV / Onida firmware).
  */
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private lateinit var orbOuterRing: View
-    private lateinit var orbInnerCore: View
-    private lateinit var orbStateLabel: TextView
-    private lateinit var micButton: Button
-    private lateinit var wakeToggleButton: Button
-    private lateinit var bridgeButton: Button
+    private lateinit var orbAccentRing: View
+    private lateinit var orbStatusLine: TextView
+    private lateinit var transcriptLine: TextView
     private lateinit var commandInput: EditText
-    private lateinit var transcriptBadge: TextView
-    private lateinit var transcriptUserText: TextView
-    private lateinit var transcriptReplyText: TextView
+    private lateinit var micButton: Button
+    private lateinit var wakeChip: Button
 
-    private lateinit var overlayBadge: TextView
-    private lateinit var micBadge: TextView
-    private lateinit var notifBadge: TextView
-    private lateinit var accBadge: TextView
-    private lateinit var visionBadge: TextView
+    private lateinit var overlayDot: View
+    private lateinit var micDot: View
+    private lateinit var notifDot: View
+    private lateinit var bridgeDot: View
+    private lateinit var bridgePillText: TextView
+    private lateinit var a11yPillText: TextView
+    private lateinit var visionPillText: TextView
 
-    private var orbAnimatorSet: AnimatorSet? = null
-    private var currentOrbState: String = "IDLE"
+    private var orbAnimSet: AnimatorSet? = null
+    private var spinAnimator: ObjectAnimator? = null
     private var pendingMicAction: String = "" // "manual" | "wake"
+    private var awaitingExternalVoiceResult: Boolean = false
 
     private var fallbackRecognizer: SpeechRecognizer? = null
     private var fallbackListening: Boolean = false
@@ -80,12 +85,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val replyText = intent.getStringExtra(SkydiveTvService.EXTRA_REPLY_TEXT).orEmpty()
                 val wakeOn = intent.getBooleanExtra(SkydiveTvService.EXTRA_WAKE_ENABLED, false)
                 runOnUiThread {
-                    if (userText.isNotEmpty()) transcriptUserText.text = "You: $userText"
-                    applyVisualState(state, replyText.ifBlank { "Ready" })
-                    updateWakeButton(wakeOn)
-                    updateBridgeButton()
+                    if (!awaitingExternalVoiceResult) {
+                        syncUiState(state, userText, replyText, wakeOn)
+                    }
                 }
             }
+        }
+    }
+
+    private val speechIntentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        awaitingExternalVoiceResult = false
+        val spoken = if (result.resultCode == Activity.RESULT_OK) {
+            result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+        } else {
+            ""
+        }
+        if (spoken.isNotEmpty()) {
+            runAndDisplayCommand(spoken)
+        } else {
+            val svc = SkydiveTvService.activeInstance
+            svc?.resumeAfterExternalVoice(500L)
+            val snap = svc?.getLiveSnapshot()
+            syncUiState(
+                snap?.state ?: "IDLE",
+                snap?.userText.orEmpty(),
+                "Didn't catch that.",
+                snap?.wakeEnabled == true
+            )
         }
     }
 
@@ -102,12 +134,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val action = pendingMicAction
         pendingMicAction = ""
         if (!granted) {
-            applyVisualState("ERROR", "Microphone permission denied. Use the text bar below.")
+            syncUiState("ERROR", "", "Mic permission denied. Type a command below.", false)
             return@registerForActivityResult
         }
         when (action) {
             "wake" -> enableWakeWordWithService()
-            "manual" -> triggerManualMic()
+            "manual" -> launchPrimaryVoiceInput()
         }
     }
 
@@ -116,9 +148,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             SkydiveTvService.setProjectionGrant(result.resultCode, result.data)
-            applyVisualState("IDLE", "Screen context ready for AI vision Q&A.")
-        } else {
-            applyVisualState("IDLE", "Screen context skipped (optional).")
+            val snap = SkydiveTvService.activeInstance?.getLiveSnapshot()
+            syncUiState(
+                snap?.state ?: "IDLE",
+                snap?.userText.orEmpty(),
+                "Screen vision enabled.",
+                snap?.wakeEnabled == true
+            )
         }
         refreshStatuses()
     }
@@ -126,7 +162,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         fallbackTts = TextToSpeech(this, this)
-        setContentView(buildMacParityTvUi())
+        setContentView(build1080pTvUi())
 
         val filter = IntentFilter(SkydiveTvService.ACTION_STATE_UPDATE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -137,10 +173,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         refreshStatuses()
-        applyVisualState(
-            if (SkydiveTvService.activeInstance?.isWakeWordActive() == true) "WAKE_WORD" else "IDLE",
-            "Ready for voice or remote commands."
-        )
     }
 
     override fun onResume() {
@@ -159,7 +191,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        stopOrbAnimation()
+        stopOrbAnimations()
         try {
             unregisterReceiver(stateReceiver)
         } catch (_: Exception) {
@@ -183,167 +215,204 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    private fun buildMacParityTvUi(): View {
+    private fun build1080pTvUi(): View {
         val d = resources.displayMetrics.density
-        val padX = (34 * d).toInt()
-        val padY = (20 * d).toInt()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#050811"))
-            setPadding(padX, padY, padX, padY)
+            setBackgroundColor(Color.parseColor("#04070F"))
+            // Comfortable 1080p TV overscan margins (zero clipping).
+            setPadding((42 * d).toInt(), (22 * d).toInt(), (42 * d).toInt(), (22 * d).toInt())
         }
 
-        // Top Header + Central Pulsing Skydive Orb
-        val heroRow = LinearLayout(this).apply {
+        // ── TOP BAR: Minimal Brand (Left) + Compact Status Dots (Right) ──
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (14 * d).toInt() }
+            )
         }
 
-        val brandCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val brandRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val miniLogo = ImageView(this).apply {
+            val sz = (26 * d).toInt()
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = (10 * d).toInt() }
+            setImageResource(R.drawable.ic_skydive_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
         val title = TextView(this).apply {
             text = "Skydive TV"
-            textSize = 28f
+            textSize = 18f
             setTextColor(Color.parseColor("#F8FAFC"))
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            letterSpacing = -0.02f
+            letterSpacing = -0.01f
         }
-        val subtitle = TextView(this).apply {
-            text = "Standalone Google TV Copilot · ws://127.0.0.1:${SkydiveTvService.PORT}"
-            textSize = 13f
-            setTextColor(Color.parseColor("#7E92B2"))
-            setPadding(0, (2 * d).toInt(), 0, 0)
-        }
-        brandCol.addView(title)
-        brandCol.addView(subtitle)
+        brandRow.addView(miniLogo)
+        brandRow.addView(title)
 
-        // Central Animated Orb Container
-        val orbCluster = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = (16 * d).toInt()
-                marginEnd = (16 * d).toInt()
-            }
-        }
-        val orbFrame = FrameLayout(this).apply {
-            val size = (86 * d).toInt()
-            layoutParams = LinearLayout.LayoutParams(size, size)
-        }
-        orbOuterRing = View(this).apply {
-            val sz = (82 * d).toInt()
-            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.CENTER)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1822D3EE"))
-                setStroke((2 * d).toInt().coerceAtLeast(2), Color.parseColor("#6638BDF8"))
-            }
-        }
-        orbInnerCore = View(this).apply {
-            val sz = (46 * d).toInt()
-            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.CENTER)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                colors = intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#0C4A6E"))
-                gradientType = GradientDrawable.RADIAL_GRADIENT
-                gradientRadius = sz * 0.65f
-                setStroke((1.5f * d).toInt().coerceAtLeast(1), Color.parseColor("#AAE0F2FE"))
-            }
-            elevation = 8 * d
-        }
-        orbFrame.addView(orbOuterRing)
-        orbFrame.addView(orbInnerCore)
-        orbStateLabel = TextView(this).apply {
-            text = "IDLE"
-            textSize = 11f
-            setTextColor(Color.parseColor("#38BDF8"))
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(0, (4 * d).toInt(), 0, 0)
-        }
-        orbCluster.addView(orbFrame)
-        orbCluster.addView(orbStateLabel)
-
-        val rightSpacer = LinearLayout(this).apply {
+        val dotsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
         }
-        val visionBtn = makeTvButton("Screen Vision", "#111C31") {
+
+        overlayDot = makeDotView()
+        micDot = makeDotView()
+        notifDot = makeDotView()
+        bridgeDot = makeDotView()
+        bridgePillText = TextView(this)
+        visionPillText = TextView(this)
+        a11yPillText = TextView(this)
+
+        dotsRow.addView(makeStatusDotPill("Overlay", overlayDot) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        })
+        dotsRow.addView(makeStatusDotPill("Mic", micDot) {
+            pendingMicAction = ""
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        })
+        dotsRow.addView(makeStatusDotPill("Notif", notifDot) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        })
+        dotsRow.addView(makeLabelStatusPill(visionPillText, "Vision · Opt") {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
-        }
-        rightSpacer.addView(visionBtn)
-
-        heroRow.addView(brandCol)
-        heroRow.addView(orbCluster)
-        heroRow.addView(rightSpacer)
-        root.addView(heroRow)
-
-        // Controls Row: Ask Skydive (Mic), Wake Word Toggle, Start/Stop Bridge, Command Input
-        val controlsCard = makeGlassCard().apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (12 * d).toInt() }
-        }
-
-        val actionBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (10 * d).toInt() }
-        }
-        micButton = makeTvButton("Ask Skydive (Mic)", "#0E7490") {
-            onMicPressed()
-        }
-        wakeToggleButton = makeTvButton("Wake Word: OFF", "#1E293B") {
-            onWakeTogglePressed()
-        }
-        bridgeButton = makeTvButton("Start Bridge", "#0284C7") {
+        })
+        dotsRow.addView(makeLabelStatusPill(a11yPillText, "A11y · Opt") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        dotsRow.addView(makeBridgeDotPill {
             toggleBridge()
-        }
-        actionBtnRow.addView(
-            micButton,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (10 * d).toInt()
-            }
-        )
-        actionBtnRow.addView(
-            wakeToggleButton,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (10 * d).toInt()
-            }
-        )
-        actionBtnRow.addView(bridgeButton)
-        controlsCard.addView(actionBtnRow)
+        })
 
-        // Text Command Input Bar
-        val inputRow = LinearLayout(this).apply {
+        topBar.addView(brandRow)
+        topBar.addView(dotsRow)
+        root.addView(topBar)
+
+        // ── CENTER STAGE: Large Glowing Skydive Logo Orb + Status + Transcript ──
+        val centerStage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        val orbFrame = FrameLayout(this).apply {
+            val sz = (146 * d).toInt()
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            clipChildren = false
+            clipToPadding = false
+        }
+        orbOuterRing = View(this).apply {
+            val sz = (138 * d).toInt()
+            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.CENTER)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1438BDF8"))
+                setStroke((1.5f * d).toInt().coerceAtLeast(1), Color.parseColor("#5538BDF8"))
+            }
+        }
+        orbAccentRing = View(this).apply {
+            val sz = (112 * d).toInt()
+            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.CENTER)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke((2 * d).toInt().coerceAtLeast(2), Color.parseColor("#9938BDF8"))
+            }
+        }
+        val orbGlassBadge = FrameLayout(this).apply {
+            val sz = (96 * d).toInt()
+            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.CENTER)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#EA080F1E"))
+                setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor("#55E0F2FE"))
+            }
+            elevation = 12 * d
+        }
+        val orbLogo = ImageView(this).apply {
+            val sz = (80 * d).toInt()
+            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.CENTER)
+            setImageResource(R.drawable.ic_skydive_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        orbGlassBadge.addView(orbLogo)
+        orbFrame.addView(orbOuterRing)
+        orbFrame.addView(orbAccentRing)
+        orbFrame.addView(orbGlassBadge)
+
+        orbStatusLine = TextView(this).apply {
+            text = "Ready"
+            textSize = 22f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setPadding(0, (14 * d).toInt(), 0, (4 * d).toInt())
+        }
+
+        transcriptLine = TextView(this).apply {
+            text = "Press Mic or type a command to control your TV."
+            textSize = 14f
+            setTextColor(Color.parseColor("#8CA2C4"))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = (640 * d).toInt()
+            setPadding((16 * d).toInt(), 0, (16 * d).toInt(), 0)
+        }
+
+        centerStage.addView(orbFrame)
+        centerStage.addView(orbStatusLine)
+        centerStage.addView(transcriptLine)
+        root.addView(centerStage)
+
+        // ── SLIM PILL COMMAND BAR: Input + Glowing Mic + Send ──
+        val pillBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding((16 * d).toInt(), (5 * d).toInt(), (6 * d).toInt(), (5 * d).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f
+                setColor(Color.parseColor("#CC0C1424"))
+                setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor("#2A4166"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                (690 * d).toInt(),
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = (14 * d).toInt()
+            }
         }
+
         commandInput = EditText(this).apply {
-            hint = "Ask or type a command (e.g. \"open Netflix\", \"volume 35%\", \"what time\", \"help\")..."
+            hint = "Ask or type a command..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#F8FAFC"))
             textSize = 14f
             isSingleLine = true
+            background = makeTransparentInputFocusBg()
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
-            background = makeInputBackground()
+            setPadding((10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt())
             isFocusable = true
             isFocusableInTouchMode = true
             setOnEditorActionListener { _, actionId, _ ->
@@ -355,74 +424,38 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = (10 * d).toInt()
+                marginEnd = (8 * d).toInt()
             }
         }
-        val sendBtn = makeTvButton("Send", "#1E293B") {
+
+        micButton = makePillButton("Mic", "#0891B2", "#22D3EE") {
+            onMicPressed()
+        }
+        val sendButton = makePillButton("Send", "#17253B", "#38BDF8") {
             submitTypedCommand()
         }
-        inputRow.addView(commandInput)
-        inputRow.addView(sendBtn)
-        controlsCard.addView(inputRow)
-        root.addView(controlsCard)
 
-        // Live Transcript & Reply Card
-        val transcriptCard = makeGlassCard().apply {
+        pillBar.addView(commandInput)
+        pillBar.addView(
+            micButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = (6 * d).toInt() }
+        )
+        pillBar.addView(sendButton)
+        root.addView(pillBar)
+
+        // ── BOTTOM ROW: Compact Quick Chips + Wake Word Pill ──
+        val chipsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (12 * d).toInt() }
+            )
         }
-        transcriptBadge = TextView(this).apply {
-            text = "IDLE"
-            textSize = 11f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding((9 * d).toInt(), (4 * d).toInt(), (9 * d).toInt(), (4 * d).toInt())
-        }
-        val transcriptCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = (12 * d).toInt()
-            }
-        }
-        transcriptUserText = TextView(this).apply {
-            text = "You: —"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            maxLines = 1
-        }
-        transcriptReplyText = TextView(this).apply {
-            text = "Skydive: Ready for voice or remote commands."
-            textSize = 15f
-            setTextColor(Color.parseColor("#E0F2FE"))
-            maxLines = 2
-        }
-        transcriptCol.addView(transcriptUserText)
-        transcriptCol.addView(transcriptReplyText)
-        transcriptCard.addView(transcriptBadge)
-        transcriptCard.addView(transcriptCol)
-        root.addView(transcriptCard)
 
-        // Quick Command Chips Row
-        val chipsCard = makeGlassCard().apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (12 * d).toInt() }
-        }
-        val chipsHeader = TextView(this).apply {
-            text = "Quick TV Commands (Direct AudioManager & PackageManager)"
-            textSize = 12f
-            setTextColor(Color.parseColor("#7E92B2"))
-            setPadding(0, 0, 0, (8 * d).toInt())
-        }
-        val chipRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         val quickChips = listOf(
             "Play/Pause" to "toggle playback",
             "Skip 30s" to "skip 30s",
@@ -432,91 +465,29 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "Netflix" to "open netflix",
             "Home" to "go home"
         )
-        quickChips.forEachIndexed { idx, (label, cmd) ->
-            val btn = makeTvButton(label, "#162238") {
+        quickChips.forEach { (label, cmd) ->
+            val chip = makePillButton(label, "#0F1829", "#38BDF8", textSizeSp = 12f, padH = 13, padV = 7) {
                 runAndDisplayCommand(cmd)
             }
-            chipRow.addView(
-                btn,
+            chipsRow.addView(
+                chip,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    if (idx < quickChips.lastIndex) marginEnd = (8 * d).toInt()
-                }
+                ).apply { marginEnd = (8 * d).toInt() }
             )
         }
-        chipsCard.addView(chipsHeader)
-        chipsCard.addView(chipRow)
-        root.addView(chipsCard)
 
-        // Status Badges Row
-        val statusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+        wakeChip = makePillButton("Wake: OFF", "#121C2E", "#38BDF8", textSizeSp = 12f, padH = 13, padV = 7) {
+            onWakeTogglePressed()
         }
-        overlayBadge = TextView(this)
-        micBadge = TextView(this)
-        notifBadge = TextView(this)
-        accBadge = TextView(this)
-        visionBadge = TextView(this)
+        chipsRow.addView(wakeChip)
+        root.addView(chipsRow)
 
-        statusRow.addView(
-            makeStatusCard("Overlay HUD", overlayBadge, "Grant") {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-            },
-            statusCardParams(d, addEndMargin = true)
-        )
-        statusRow.addView(
-            makeStatusCard("Microphone", micBadge, "Allow") {
-                pendingMicAction = ""
-                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            },
-            statusCardParams(d, addEndMargin = true)
-        )
-        statusRow.addView(
-            makeStatusCard("Notifications", notifBadge, "Allow") {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
-            statusCardParams(d, addEndMargin = true)
-        )
-        statusRow.addView(
-            makeStatusCard("Screen Vision", visionBadge, "Enable") {
-                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
-            },
-            statusCardParams(d, addEndMargin = true)
-        )
-        statusRow.addView(
-            makeStatusCard("Accessibility", accBadge, "Open") {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            },
-            statusCardParams(d, addEndMargin = false)
-        )
-        root.addView(statusRow)
-
-        return ScrollView(this).apply {
-            isFillViewport = true
-            setBackgroundColor(Color.parseColor("#050811"))
-            addView(root)
-        }
+        return root
     }
 
-    private fun statusCardParams(d: Float, addEndMargin: Boolean): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            if (addEndMargin) marginEnd = (8 * d).toInt()
-        }
-    }
+    // ── VOICE INPUT (Katniss RecognizerIntent primary, SpeechRecognizer fallback) ──
 
     private fun onMicPressed() {
         if (!hasMicPermission()) {
@@ -524,10 +495,37 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        triggerManualMic()
+        launchPrimaryVoiceInput()
     }
 
-    private fun triggerManualMic() {
+    private fun launchPrimaryVoiceInput() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Ask Skydive TV")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+        }
+        val canHandle = intent.resolveActivity(packageManager) != null
+        if (canHandle) {
+            awaitingExternalVoiceResult = true
+            SkydiveTvService.activeInstance?.pauseForExternalVoice()
+            syncUiState(
+                "LISTENING",
+                "",
+                "Listening via TV remote mic...",
+                SkydiveTvService.activeInstance?.isWakeWordActive() == true
+            )
+            try {
+                speechIntentLauncher.launch(intent)
+                return
+            } catch (_: Exception) {
+                awaitingExternalVoiceResult = false
+            }
+        }
+        // Fallback only when no activity handles ACTION_RECOGNIZE_SPEECH.
+        triggerFallbackSpeechRecognizer()
+    }
+
+    private fun triggerFallbackSpeechRecognizer() {
         val svc = SkydiveTvService.activeInstance
         if (svc != null) {
             svc.startManualVoiceCommand()
@@ -535,20 +533,92 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         if (fallbackListening) {
             stopFallbackListening()
-            applyVisualState("IDLE", "Listening cancelled.")
+            syncUiState("IDLE", "", "Ready", false)
             return
         }
-        beginFallbackListening()
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            syncUiState("ERROR", "", "Voice unavailable on this TV. Type a command.", false)
+            return
+        }
+        try {
+            if (fallbackRecognizer == null) {
+                fallbackRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                    setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {
+                            fallbackListening = true
+                            syncUiState("LISTENING", "", "Listening...", false)
+                        }
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {
+                            fallbackListening = false
+                            syncUiState("THINKING", "", "Thinking...", false)
+                        }
+                        override fun onError(error: Int) {
+                            fallbackListening = false
+                            syncUiState("ERROR", "", "Voice error ($error). Try typing.", false)
+                        }
+                        override fun onResults(results: Bundle?) {
+                            fallbackListening = false
+                            val spoken = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            if (spoken.isNotEmpty()) {
+                                runAndDisplayCommand(spoken)
+                            } else {
+                                syncUiState("IDLE", "", "Didn't catch that.", false)
+                            }
+                        }
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val partial = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            if (partial.isNotEmpty()) {
+                                transcriptLine.text = "\"$partial\""
+                            }
+                        }
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+                }
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            }
+            fallbackRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            fallbackListening = false
+            syncUiState("ERROR", "", "Could not start voice input.", false)
+        }
     }
+
+    private fun stopFallbackListening() {
+        val hadActive = fallbackListening
+        fallbackListening = false
+        if (!hadActive) return
+        try {
+            fallbackRecognizer?.stopListening()
+            fallbackRecognizer?.cancel()
+        } catch (_: Exception) {
+            // Ignore.
+        }
+    }
+
+    // ── WAKE WORD & BRIDGE CONTROLS ──
 
     private fun onWakeTogglePressed() {
         val svc = SkydiveTvService.activeInstance
-        val currentlyOn = svc?.isWakeWordActive() ?: SkydiveTvService.isWakeWordPrefEnabled(this)
+        val currentlyOn = svc?.isWakeWordActive() == true
         if (currentlyOn) {
             SkydiveTvService.setWakeWordPrefEnabled(this, false)
-            svc?.setWakeWordEnabled(false)
-            updateWakeButton(false)
-            applyVisualState("IDLE", "Wake Word turned OFF.")
+            svc.setWakeWordEnabled(false)
+            refreshStatuses()
             return
         }
         if (!hasMicPermission()) {
@@ -564,110 +634,33 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val svc = SkydiveTvService.activeInstance
         if (svc != null) {
             val active = svc.setWakeWordEnabled(true)
-            updateWakeButton(active)
+            val snap = svc.getLiveSnapshot()
+            syncUiState(snap.state, snap.userText, snap.replyText, active)
         } else {
             val serviceIntent = Intent(this, SkydiveTvService::class.java)
             ContextCompat.startForegroundService(this, serviceIntent)
             if (Settings.canDrawOverlays(this)) {
                 startService(Intent(this, TvOverlayHud::class.java))
             }
-            updateWakeButton(true)
-            applyVisualState("WAKE_WORD", "Starting Wake Word...")
-            window.decorView.postDelayed({ refreshStatuses() }, 350L)
+            syncUiState("WAKE_WORD", "", "Starting Wake Word...", true)
+            window.decorView.postDelayed({ refreshStatuses() }, 400L)
         }
     }
 
-    private fun beginFallbackListening() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            applyVisualState("ERROR", "Speech service unavailable on this TV. Use the text box.")
-            return
-        }
-        try {
-            if (fallbackRecognizer == null) {
-                fallbackRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                    setRecognitionListener(object : RecognitionListener {
-                        override fun onReadyForSpeech(params: Bundle?) {
-                            fallbackListening = true
-                            micButton.text = "Stop Listening"
-                            applyVisualState("LISTENING", "Listening...")
-                        }
-
-                        override fun onBeginningOfSpeech() {}
-                        override fun onRmsChanged(rmsdB: Float) {}
-                        override fun onBufferReceived(buffer: ByteArray?) {}
-
-                        override fun onEndOfSpeech() {
-                            fallbackListening = false
-                            micButton.text = "Ask Skydive (Mic)"
-                            applyVisualState("THINKING", "Thinking...")
-                        }
-
-                        override fun onError(error: Int) {
-                            fallbackListening = false
-                            micButton.text = "Ask Skydive (Mic)"
-                            val msg = when (error) {
-                                SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Try again."
-                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
-                                SpeechRecognizer.ERROR_AUDIO -> "Mic audio error."
-                                else -> "Voice error ($error)."
-                            }
-                            applyVisualState("ERROR", msg)
-                        }
-
-                        override fun onResults(results: Bundle?) {
-                            fallbackListening = false
-                            micButton.text = "Ask Skydive (Mic)"
-                            val spoken = results
-                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                ?.firstOrNull()
-                                ?.trim()
-                                .orEmpty()
-                            if (spoken.isNotEmpty()) {
-                                runAndDisplayCommand(spoken)
-                            } else {
-                                applyVisualState("IDLE", "Didn't catch that.")
-                            }
-                        }
-
-                        override fun onPartialResults(partialResults: Bundle?) {
-                            val partial = partialResults
-                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                ?.firstOrNull()
-                                ?.trim()
-                                .orEmpty()
-                            if (partial.isNotEmpty()) {
-                                transcriptUserText.text = "You: $partial"
-                            }
-                        }
-
-                        override fun onEvent(eventType: Int, params: Bundle?) {}
-                    })
-                }
+    private fun toggleBridge() {
+        val serviceIntent = Intent(this, SkydiveTvService::class.java)
+        val overlayIntent = Intent(this, TvOverlayHud::class.java)
+        if (SkydiveTvService.isRunning) {
+            stopService(serviceIntent)
+            stopService(overlayIntent)
+            syncUiState("IDLE", "", "Bridge stopped.", false)
+        } else {
+            ContextCompat.startForegroundService(this, serviceIntent)
+            if (Settings.canDrawOverlays(this)) {
+                startService(overlayIntent)
             }
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-            }
-            fallbackRecognizer?.startListening(intent)
-        } catch (_: Exception) {
-            fallbackListening = false
-            micButton.text = "Ask Skydive (Mic)"
-            applyVisualState("ERROR", "Could not start voice input.")
         }
-    }
-
-    private fun stopFallbackListening() {
-        fallbackListening = false
-        try {
-            fallbackRecognizer?.stopListening()
-            fallbackRecognizer?.cancel()
-        } catch (_: Exception) {
-            // Ignore.
-        }
-        if (::micButton.isInitialized) {
-            micButton.text = "Ask Skydive (Mic)"
-        }
+        window.decorView.postDelayed({ refreshStatuses() }, 350L)
     }
 
     private fun submitTypedCommand() {
@@ -678,16 +671,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun runAndDisplayCommand(cmd: String) {
-        transcriptUserText.text = "You: $cmd"
-        applyVisualState("THINKING", "Thinking...")
+        val svc = SkydiveTvService.activeInstance
+        val wakeOn = svc?.isWakeWordActive() == true
+        syncUiState("THINKING", cmd, "Thinking...", wakeOn)
 
-        val serviceActive = SkydiveTvService.activeInstance != null
-        val res = SkydiveTvService.executeLocalCommand(this, cmd, speakReply = serviceActive)
+        val res = SkydiveTvService.executeLocalCommand(this, cmd, speakReply = svc != null)
         val ok = res.optBoolean("ok", false)
         val reply = res.optString("message", if (ok) "Done." else "Command failed.")
 
-        if (!serviceActive) {
-            applyVisualState(if (ok) "SPEAKING" else "ERROR", reply)
+        if (svc == null) {
+            syncUiState(if (ok) "SPEAKING" else "ERROR", cmd, reply, false)
             if (fallbackTtsReady) {
                 try {
                     fallbackTts?.speak(
@@ -703,107 +696,107 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun applyVisualState(state: String, reply: String) {
-        val norm = state.uppercase()
-        currentOrbState = norm
+    // ── SINGLE SOURCE OF TRUTH UI SYNC ──
+
+    private fun syncUiState(rawState: String, userText: String, replyText: String, wakeOn: Boolean) {
+        // Hard guard: never display WAKE_WORD unless wakeOn is strictly true.
+        val norm = when {
+            rawState.equals("WAKE_WORD", ignoreCase = true) && !wakeOn -> "IDLE"
+            else -> rawState.uppercase()
+        }
         val d = resources.displayMetrics.density
 
-        val (badgeLabel, accentHex, ringFillHex, innerEndHex, pulseMs, pulseScale) = when (norm) {
-            "WAKE_WORD" -> OrbStyle("WAKE WORD", "#38BDF8", "#1E38BDF8", "#075985", 2200L, 1.07f)
-            "LISTENING" -> OrbStyle("LISTENING", "#22D3EE", "#3322D3EE", "#0891B2", 650L, 1.18f)
-            "THINKING" -> OrbStyle("THINKING", "#818CF8", "#2B818CF8", "#3730A3", 520L, 1.12f)
-            "SPEAKING" -> OrbStyle("SPEAKING", "#34D399", "#2834D399", "#047857", 750L, 1.14f)
-            "ERROR" -> OrbStyle("ERROR", "#FB7185", "#28FB7185", "#881337", 1200L, 1.04f)
-            else -> OrbStyle("IDLE", "#38BDF8", "#1238BDF8", "#0C4A6E", 2800L, 1.03f)
+        val style = when (norm) {
+            "WAKE_WORD" -> OrbVisual("Wake Word", "#38BDF8", "#1F38BDF8", "#9938BDF8", 2100L, 1.09f, false)
+            "LISTENING" -> OrbVisual("Listening...", "#22D3EE", "#3622D3EE", "#DD22D3EE", 600L, 1.2f, false)
+            "THINKING" -> OrbVisual("Thinking...", "#818CF8", "#2B818CF8", "#BB818CF8", 520L, 1.12f, true)
+            "SPEAKING" -> OrbVisual("Speaking...", "#34D399", "#2834D399", "#AA34D399", 720L, 1.13f, false)
+            "ERROR" -> OrbVisual("Error", "#FB7185", "#28FB7185", "#BBFB7185", 1000L, 1.05f, false)
+            else -> OrbVisual("Ready", "#38BDF8", "#1238BDF8", "#6638BDF8", 3000L, 1.03f, false)
         }
 
-        val accentColor = Color.parseColor(accentHex)
-        orbStateLabel.text = badgeLabel
-        orbStateLabel.setTextColor(accentColor)
+        val accent = Color.parseColor(style.accentHex)
+        orbStatusLine.text = style.label
+        orbStatusLine.setTextColor(if (norm == "IDLE") Color.parseColor("#F8FAFC") else accent)
+
+        val cleanReply = if (norm == "IDLE" && replyText.equals("Wake Word Ready", ignoreCase = true)) {
+            "Press Mic or type a command to control your TV."
+        } else {
+            replyText.ifBlank { "Ready" }
+        }
+        transcriptLine.text = if (userText.isNotBlank() && norm != "IDLE") {
+            "\"$userText\"  →  $cleanReply"
+        } else {
+            cleanReply
+        }
 
         (orbOuterRing.background as? GradientDrawable)?.apply {
-            setColor(Color.parseColor(ringFillHex))
-            setStroke((2 * d).toInt().coerceAtLeast(2), accentColor)
+            setColor(Color.parseColor(style.fillHex))
+            setStroke((1.5f * d).toInt().coerceAtLeast(1), Color.parseColor(style.ringHex))
         }
-        (orbInnerCore.background as? GradientDrawable)?.apply {
-            colors = intArrayOf(accentColor, Color.parseColor(innerEndHex))
-        }
+        (orbAccentRing.background as? GradientDrawable)?.setStroke(
+            (2 * d).toInt().coerceAtLeast(2),
+            accent
+        )
 
-        transcriptBadge.text = badgeLabel
-        transcriptBadge.setTextColor(accentColor)
-        transcriptBadge.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f
-            setColor(Color.parseColor(ringFillHex))
-        }
-        transcriptReplyText.text = "Skydive: $reply"
+        // Keep Wake toggle pill strictly synced with the same wakeOn flag.
+        wakeChip.text = if (wakeOn) "Wake: ON" else "Wake: OFF"
+        wakeChip.background = makePillStates(if (wakeOn) "#0369A1" else "#121C2E", "#38BDF8")
 
-        micButton.text = if (norm == "LISTENING") "Listening..." else "Ask Skydive (Mic)"
-        startOrbAnimation(pulseMs, pulseScale)
+        micButton.text = if (norm == "LISTENING") "Listening..." else "Mic"
+        applyOrbAnimation(style)
     }
 
-    private data class OrbStyle(
+    private data class OrbVisual(
         val label: String,
         val accentHex: String,
-        val ringFillHex: String,
-        val innerEndHex: String,
+        val fillHex: String,
+        val ringHex: String,
         val durationMs: Long,
-        val scale: Float
+        val maxScale: Float,
+        val spin: Boolean
     )
 
-    private fun startOrbAnimation(durationMs: Long, maxScale: Float) {
-        stopOrbAnimation()
-        val sx = ObjectAnimator.ofFloat(orbOuterRing, "scaleX", 1f, maxScale).apply {
-            duration = durationMs
+    private fun applyOrbAnimation(style: OrbVisual) {
+        stopOrbAnimations()
+        val sx = ObjectAnimator.ofFloat(orbOuterRing, "scaleX", 1f, style.maxScale).apply {
+            duration = style.durationMs
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
         }
-        val sy = ObjectAnimator.ofFloat(orbOuterRing, "scaleY", 1f, maxScale).apply {
-            duration = durationMs
+        val sy = ObjectAnimator.ofFloat(orbOuterRing, "scaleY", 1f, style.maxScale).apply {
+            duration = style.durationMs
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
         }
-        val alpha = ObjectAnimator.ofFloat(orbOuterRing, "alpha", 0.95f, 0.45f).apply {
-            duration = durationMs
+        val alpha = ObjectAnimator.ofFloat(orbOuterRing, "alpha", 0.95f, 0.42f).apply {
+            duration = style.durationMs
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
         }
-        orbAnimatorSet = AnimatorSet().apply {
+        orbAnimSet = AnimatorSet().apply {
             playTogether(sx, sy, alpha)
             start()
         }
-    }
-
-    private fun stopOrbAnimation() {
-        orbAnimatorSet?.cancel()
-        orbAnimatorSet = null
-    }
-
-    private fun toggleBridge() {
-        val serviceIntent = Intent(this, SkydiveTvService::class.java)
-        val overlayIntent = Intent(this, TvOverlayHud::class.java)
-        if (SkydiveTvService.isRunning) {
-            stopService(serviceIntent)
-            stopService(overlayIntent)
-        } else {
-            ContextCompat.startForegroundService(this, serviceIntent)
-            if (Settings.canDrawOverlays(this)) {
-                startService(overlayIntent)
+        if (style.spin) {
+            spinAnimator = ObjectAnimator.ofFloat(orbAccentRing, "rotation", 0f, 360f).apply {
+                duration = 1200L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = LinearInterpolator()
+                start()
             }
         }
-        window.decorView.postDelayed({ refreshStatuses() }, 300L)
     }
 
-    private fun updateWakeButton(active: Boolean) {
-        wakeToggleButton.text = if (active) "Wake Word: ON" else "Wake Word: OFF"
-        wakeToggleButton.background = makeButtonStates(if (active) "#0369A1" else "#1E293B")
+    private fun stopOrbAnimations() {
+        orbAnimSet?.cancel()
+        orbAnimSet = null
+        spinAnimator?.cancel()
+        spinAnimator = null
+        if (::orbAccentRing.isInitialized) orbAccentRing.rotation = 0f
     }
 
-    private fun updateBridgeButton() {
-        val running = SkydiveTvService.isRunning
-        bridgeButton.text = if (running) "Stop Bridge" else "Start Bridge"
-        bridgeButton.background = makeButtonStates(if (running) "#0F766E" else "#0284C7")
-    }
+    // ── ACCURATE STATUS & PERMISSION CHECKS ──
 
     private fun refreshStatuses() {
         val overlayOk = Settings.canDrawOverlays(this)
@@ -814,17 +807,64 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } else {
             true
         }
-        val accOk = isAccessibilityEnabled()
+        val accOk = isAccessibilityStrictlyEnabled()
         val visionOk = SkydiveTvService.hasScreenCaptureConsent
+        val bridgeOk = SkydiveTvService.isRunning
 
-        styleBadge(overlayBadge, overlayOk, optional = false)
-        styleBadge(micBadge, micOk, optional = false)
-        styleBadge(notifBadge, notifOk, optional = false)
-        styleBadge(visionBadge, visionOk, optional = true)
-        styleBadge(accBadge, accOk, optional = true)
+        setDotColor(overlayDot, if (overlayOk) "#34D399" else "#FBBF24")
+        setDotColor(micDot, if (micOk) "#34D399" else "#FBBF24")
+        setDotColor(notifDot, if (notifOk) "#34D399" else "#FBBF24")
+        setDotColor(bridgeDot, if (bridgeOk) "#22D3EE" else "#64748B")
+        bridgePillText.text = if (bridgeOk) "Bridge" else "Start"
 
-        updateBridgeButton()
-        updateWakeButton(SkydiveTvService.activeInstance?.isWakeWordActive() == true)
+        visionPillText.text = if (visionOk) "Vision ✓" else "Vision · Opt"
+        visionPillText.setTextColor(Color.parseColor(if (visionOk) "#34D399" else "#8CA2C4"))
+
+        a11yPillText.text = if (accOk) "A11y ✓" else "A11y · Opt"
+        a11yPillText.setTextColor(Color.parseColor(if (accOk) "#34D399" else "#8CA2C4"))
+
+        val snap = SkydiveTvService.activeInstance?.getLiveSnapshot()
+        if (snap != null) {
+            syncUiState(snap.state, snap.userText, snap.replyText, snap.wakeEnabled)
+        } else {
+            syncUiState("IDLE", "", "Press Mic or type a command to control your TV.", false)
+        }
+    }
+
+    /**
+     * Strict Accessibility check: avoids false GRANTED readings on OEM Google TV builds.
+     */
+    private fun isAccessibilityStrictlyEnabled(): Boolean {
+        if (TvAccessibilityService.isConnected()) return true
+        val enabledFlag = try {
+            Settings.Secure.getInt(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+        } catch (_: Exception) {
+            0
+        }
+        if (enabledFlag != 1) return false
+
+        val expected = ComponentName(this, TvAccessibilityService::class.java)
+        val expectedFlat = expected.flattenToString()
+        val expectedShort = expected.flattenToShortString()
+        val setting = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty()
+
+        val inSecureSetting = setting.split(':').any { entry ->
+            entry.equals(expectedFlat, ignoreCase = true) ||
+                entry.equals(expectedShort, ignoreCase = true)
+        }
+        if (!inSecureSetting) return false
+
+        val am = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val list = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        return list.any { info ->
+            val si = info.resolveInfo?.serviceInfo
+            si != null &&
+                si.packageName == packageName &&
+                si.name == TvAccessibilityService::class.java.name
+        }
     }
 
     private fun hasMicPermission(): Boolean {
@@ -834,33 +874,107 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun makeGlassCard(): LinearLayout {
+    // ── COMPACT OBSIDIAN UI HELPERS ──
+
+    private fun makeDotView(): View {
         val d = resources.displayMetrics.density
-        return LinearLayout(this).apply {
-            val pad = (13 * d).toInt()
-            setPadding(pad, pad, pad, pad)
+        val sz = (7 * d).toInt()
+        return View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = (6 * d).toInt() }
             background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 16 * d
-                setColor(Color.parseColor("#0E1626"))
-                setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor("#1F304A"))
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#64748B"))
             }
         }
     }
 
-    private fun makeInputBackground(): StateListDrawable {
+    private fun setDotColor(dot: View, hex: String) {
+        (dot.background as? GradientDrawable)?.setColor(Color.parseColor(hex))
+    }
+
+    private fun makeStatusDotPill(label: String, dot: View, onClick: () -> Unit): LinearLayout {
+        val d = resources.displayMetrics.density
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setPadding((10 * d).toInt(), (5 * d).toInt(), (10 * d).toInt(), (5 * d).toInt())
+            background = makePillStates("#0E1626", "#38BDF8")
+            addView(dot)
+            addView(TextView(context).apply {
+                text = label
+                textSize = 11f
+                setTextColor(Color.parseColor("#CBD5E1"))
+            })
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = (6 * d).toInt() }
+        }
+    }
+
+    private fun makeLabelStatusPill(textView: TextView, initial: String, onClick: () -> Unit): LinearLayout {
+        val d = resources.displayMetrics.density
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setPadding((10 * d).toInt(), (5 * d).toInt(), (10 * d).toInt(), (5 * d).toInt())
+            background = makePillStates("#0C1322", "#38BDF8")
+            textView.apply {
+                text = initial
+                textSize = 11f
+                setTextColor(Color.parseColor("#8CA2C4"))
+            }
+            addView(textView)
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = (6 * d).toInt() }
+        }
+    }
+
+    private fun makeBridgeDotPill(onClick: () -> Unit): LinearLayout {
+        val d = resources.displayMetrics.density
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setPadding((11 * d).toInt(), (5 * d).toInt(), (11 * d).toInt(), (5 * d).toInt())
+            background = makePillStates("#0E223B", "#22D3EE")
+            addView(bridgeDot)
+            bridgePillText.apply {
+                text = "Start"
+                textSize = 11f
+                setTextColor(Color.parseColor("#E0F2FE"))
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            }
+            addView(bridgePillText)
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = (8 * d).toInt() }
+        }
+    }
+
+    private fun makeTransparentInputFocusBg(): StateListDrawable {
         val d = resources.displayMetrics.density
         val normal = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 10 * d
-            setColor(Color.parseColor("#070D19"))
-            setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor("#2A3D5C"))
+            cornerRadius = 999f
+            setColor(Color.TRANSPARENT)
         }
         val focused = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 10 * d
-            setColor(Color.parseColor("#0B1528"))
-            setStroke((2 * d).toInt().coerceAtLeast(2), Color.parseColor("#38BDF8"))
+            cornerRadius = 999f
+            setColor(Color.parseColor("#1838BDF8"))
+            setStroke((1.5f * d).toInt().coerceAtLeast(1), Color.parseColor("#38BDF8"))
         }
         return StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), focused)
@@ -868,103 +982,52 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun makeButtonStates(baseColorHex: String): StateListDrawable {
+    private fun makePillStates(baseHex: String, focusStrokeHex: String): StateListDrawable {
         val d = resources.displayMetrics.density
-        val normalBg = GradientDrawable().apply {
+        val normal = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 10 * d
-            setColor(Color.parseColor(baseColorHex))
-            setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor("#334E73"))
+            cornerRadius = 999f
+            setColor(Color.parseColor(baseHex))
+            setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor("#243652"))
         }
-        val focusedBg = GradientDrawable().apply {
+        val focused = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 10 * d
+            cornerRadius = 999f
             setColor(Color.parseColor("#0EA5E9"))
-            setStroke((2 * d).toInt().coerceAtLeast(2), Color.parseColor("#E0F2FE"))
+            setStroke((2 * d).toInt().coerceAtLeast(2), Color.parseColor(focusStrokeHex))
         }
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), focusedBg)
-            addState(intArrayOf(android.R.attr.state_selected), focusedBg)
-            addState(intArrayOf(android.R.attr.state_pressed), focusedBg)
-            addState(intArrayOf(), normalBg)
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(android.R.attr.state_selected), focused)
+            addState(intArrayOf(android.R.attr.state_pressed), focused)
+            addState(intArrayOf(), normal)
         }
     }
 
-    private fun makeTvButton(label: String, baseColorHex: String, onClick: () -> Unit): Button {
+    private fun makePillButton(
+        label: String,
+        baseHex: String,
+        focusHex: String,
+        textSizeSp: Float = 13f,
+        padH: Int = 16,
+        padV: Int = 8,
+        onClick: () -> Unit
+    ): Button {
         val d = resources.displayMetrics.density
         return Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 13f
+            textSize = textSizeSp
             setTextColor(Color.parseColor("#F8FAFC"))
-            background = makeButtonStates(baseColorHex)
+            background = makePillStates(baseHex, focusHex)
             isFocusable = true
             isFocusableInTouchMode = true
-            setPadding((14 * d).toInt(), (9 * d).toInt(), (14 * d).toInt(), (9 * d).toInt())
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding((padH * d).toInt(), (padV * d).toInt(), (padH * d).toInt(), (padV * d).toInt())
             setOnClickListener { onClick() }
         }
-    }
-
-    private fun makeStatusCard(
-        title: String,
-        badge: TextView,
-        actionLabel: String,
-        onClick: () -> Unit
-    ): LinearLayout {
-        val d = resources.displayMetrics.density
-        return makeGlassCard().apply {
-            orientation = LinearLayout.VERTICAL
-            val titleView = TextView(context).apply {
-                text = title
-                textSize = 13f
-                setTextColor(Color.parseColor("#E2E8F0"))
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                maxLines = 1
-            }
-            badge.textSize = 10f
-            badge.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            badge.setPadding((7 * d).toInt(), (3 * d).toInt(), (7 * d).toInt(), (3 * d).toInt())
-            badge.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (5 * d).toInt()
-                bottomMargin = (8 * d).toInt()
-            }
-            addView(titleView)
-            addView(badge)
-            addView(makeTvButton(actionLabel, "#162238", onClick))
-        }
-    }
-
-    private fun styleBadge(badge: TextView, granted: Boolean, optional: Boolean) {
-        val text = when {
-            granted -> "GRANTED"
-            optional -> "OPTIONAL"
-            else -> "NEEDED"
-        }
-        val fgColor = when {
-            granted -> "#34D399"
-            optional -> "#94A3B8"
-            else -> "#FBBF24"
-        }
-        val bgColor = when {
-            granted -> "#1A10B981"
-            optional -> "#1A64748B"
-            else -> "#1AF59E0B"
-        }
-        badge.text = text
-        badge.setTextColor(Color.parseColor(fgColor))
-        badge.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f
-            setColor(Color.parseColor(bgColor))
-        }
-    }
-
-    private fun isAccessibilityEnabled(): Boolean {
-        val am = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val enabled = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-        return enabled.any { it.resolveInfo.serviceInfo.packageName == packageName }
     }
 }

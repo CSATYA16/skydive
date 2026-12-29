@@ -9,6 +9,7 @@ import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -17,9 +18,9 @@ import java.util.Locale
 
 /**
  * Lightweight, low-CPU wake word & voice command loop for Android TV / Google TV.
- * Uses Android's SpeechRecognizer on the main thread with adaptive restart backoff
- * on ERROR_NO_MATCH / ERROR_SPEECH_TIMEOUT, a subtle ToneGenerator confirmation chime,
- * and automatic pause/resume around command capture and TTS playback.
+ * Guards every stop/cancel call so disconnected Katniss sessions never throw
+ * "SpeechRecognizer: not connected to the recognition service", and backs off cleanly
+ * when Google TV cancels immediately.
  */
 class WakeWordEngine(
     private val context: Context,
@@ -44,8 +45,12 @@ class WakeWordEngine(
     private var isListeningActive: Boolean = false
 
     @Volatile
+    private var isConnected: Boolean = false
+
+    @Volatile
     private var isDestroyed: Boolean = false
 
+    private var lastStartUptimeMs: Long = 0L
     private var consecutiveErrors: Int = 0
     private var pendingRestartRunnable: Runnable? = null
     private var wakeWordAlreadyTriggeredInUtterance: Boolean = false
@@ -65,14 +70,14 @@ class WakeWordEngine(
             "skydye"
         )
 
-        private const val RESTART_DELAY_NORMAL_MS = 450L
-        private const val RESTART_DELAY_MAX_MS = 2800L
-        private const val COMMAND_WINDOW_DELAY_MS = 280L
+        private const val RESTART_DELAY_NORMAL_MS = 650L
+        private const val RESTART_DELAY_FAST_CANCEL_MS = 2200L
+        private const val RESTART_DELAY_MAX_MS = 8500L
+        private const val FAST_CANCEL_THRESHOLD_MS = 950L
+        private const val COMMAND_WINDOW_DELAY_MS = 320L
     }
 
     fun isWakeEnabled(): Boolean = wakeEnabled
-
-    fun isCapturingCommandNow(): Boolean = isCapturingCommand
 
     fun hasRecordAudioPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -99,22 +104,21 @@ class WakeWordEngine(
             isCapturingCommand = false
             consecutiveErrors = 0
             onStateChange("WAKE_WORD", "Wake Word Ready")
-            scheduleStart(180L)
+            scheduleStart(240L)
         } else {
             mainHandler.post {
                 cancelPendingRestart()
-                if (!isCapturingCommand) {
-                    stopRecognizerQuietly()
-                    onStateChange("IDLE", "Ready")
-                }
+                isCapturingCommand = false
+                isPausedForSpeech = false
+                stopRecognizerQuietly()
+                onStateChange("IDLE", "Ready")
             }
         }
         return wakeEnabled
     }
 
     /**
-     * Triggers one-shot command listening immediately (e.g. from the "Ask Skydive" button),
-     * pausing wake-word monitoring without microphone contention.
+     * Fallback one-shot command listening when no RecognizerIntent activity is present.
      */
     fun startManualCommandCapture(): Boolean {
         if (!hasRecordAudioPermission()) {
@@ -138,24 +142,20 @@ class WakeWordEngine(
         return true
     }
 
-    fun cancelActiveCapture() {
+    /**
+     * Releases the microphone cleanly before ActivityResultLauncher invokes Katniss /
+     * RecognizerIntent so the Bluetooth remote mic never conflicts.
+     */
+    fun pauseForExternalVoice() {
         mainHandler.post {
-            cancelPendingRestart()
+            isPausedForSpeech = true
             isCapturingCommand = false
-            isPausedForSpeech = false
+            cancelPendingRestart()
             stopRecognizerQuietly()
-            if (wakeEnabled) {
-                onStateChange("WAKE_WORD", "Wake Word Ready")
-                scheduleStart(RESTART_DELAY_NORMAL_MS)
-            } else {
-                onStateChange("IDLE", "Ready")
-            }
+            destroyRecognizerQuietly()
         }
     }
 
-    /**
-     * Called when Skydive begins speaking via TTS so the TV speakers never re-trigger the mic.
-     */
     fun pauseForSpeaking() {
         mainHandler.post {
             isPausedForSpeech = true
@@ -166,10 +166,7 @@ class WakeWordEngine(
         }
     }
 
-    /**
-     * Called after TTS finishes (or after a safety timeout) to resume wake-word listening.
-     */
-    fun resumeAfterSpeaking(delayMs: Long = 550L) {
+    fun resumeAfterSpeaking(delayMs: Long = 700L) {
         mainHandler.post {
             isPausedForSpeech = false
             isCapturingCommand = false
@@ -190,12 +187,7 @@ class WakeWordEngine(
         mainHandler.post {
             cancelPendingRestart()
             stopRecognizerQuietly()
-            try {
-                recognizer?.destroy()
-            } catch (_: Exception) {
-                // Ignore.
-            }
-            recognizer = null
+            destroyRecognizerQuietly()
             try {
                 toneGenerator?.release()
             } catch (_: Exception) {
@@ -214,6 +206,18 @@ class WakeWordEngine(
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun destroyRecognizerQuietly() {
+        isListeningActive = false
+        isConnected = false
+        val sr = recognizer ?: return
+        recognizer = null
+        try {
+            sr.destroy()
+        } catch (_: Exception) {
+            // Ignore disconnected Katniss service teardown errors.
         }
     }
 
@@ -237,12 +241,20 @@ class WakeWordEngine(
     }
 
     private fun stopRecognizerQuietly() {
+        val sr = recognizer
+        val shouldSignal = sr != null && (isListeningActive || isConnected)
         isListeningActive = false
+        isConnected = false
+        if (!shouldSignal) return
         try {
-            recognizer?.stopListening()
-            recognizer?.cancel()
+            sr?.stopListening()
         } catch (_: Exception) {
-            // Ignore.
+            // Ignore if Katniss already detached.
+        }
+        try {
+            sr?.cancel()
+        } catch (_: Exception) {
+            // Ignore if Katniss already detached.
         }
     }
 
@@ -253,6 +265,7 @@ class WakeWordEngine(
             return
         }
         wakeWordAlreadyTriggeredInUtterance = false
+        lastStartUptimeMs = SystemClock.uptimeMillis()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -263,25 +276,31 @@ class WakeWordEngine(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             if (!forCommand) {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                putExtra(
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    900L
+                )
             }
         }
         try {
             isListeningActive = true
+            isConnected = false
             sr.startListening(intent)
         } catch (_: Exception) {
             isListeningActive = false
+            isConnected = false
             consecutiveErrors++
-            val backoff = computeBackoffMs()
+            destroyRecognizerQuietly()
             if (wakeEnabled && !isPausedForSpeech) {
-                scheduleStart(backoff)
+                scheduleStart(computeBackoffMs(fastCancel = true))
             }
         }
     }
 
-    private fun computeBackoffMs(): Long {
-        val step = consecutiveErrors.coerceIn(0, 5)
-        return (RESTART_DELAY_NORMAL_MS + step * 420L).coerceAtMost(RESTART_DELAY_MAX_MS)
+    private fun computeBackoffMs(fastCancel: Boolean): Long {
+        val base = if (fastCancel) RESTART_DELAY_FAST_CANCEL_MS else RESTART_DELAY_NORMAL_MS
+        val step = consecutiveErrors.coerceIn(0, 4)
+        return (base + step * 1500L).coerceAtMost(RESTART_DELAY_MAX_MS)
     }
 
     private fun playChime() {
@@ -291,24 +310,18 @@ class WakeWordEngine(
             }
             toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 130)
         } catch (_: Exception) {
-            // Some TV firmware blocks ToneGenerator — never crash on a chime.
+            // Some TV firmware blocks ToneGenerator.
         }
     }
 
-    /**
-     * Checks whether a transcript contains a wake phrase.
-     * Returns null if not matched, "" if only the wake phrase was spoken,
-     * or the trailing command string (e.g. "mute" from "hey skydive mute").
-     */
     private fun extractTrailingCommand(raw: String): String? {
         val lower = raw.trim().lowercase()
         if (lower.isEmpty()) return null
         for (variant in WAKE_VARIANTS) {
             val idx = lower.indexOf(variant)
             if (idx >= 0) {
-                val after = lower.substring(idx + variant.length)
+                return lower.substring(idx + variant.length)
                     .trim(' ', ',', '.', '!', '?', ':', ';')
-                return after
             }
         }
         return null
@@ -336,12 +349,15 @@ class WakeWordEngine(
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            isConnected = true
             isListeningActive = true
             consecutiveErrors = 0
             if (isCapturingCommand) {
                 onStateChange("LISTENING", "Listening...")
             } else if (wakeEnabled && !isPausedForSpeech) {
                 onStateChange("WAKE_WORD", "Wake Word Ready")
+            } else if (!isPausedForSpeech) {
+                onStateChange("IDLE", "Ready")
             }
         }
 
@@ -357,7 +373,10 @@ class WakeWordEngine(
         }
 
         override fun onError(error: Int) {
+            val elapsedMs = SystemClock.uptimeMillis() - lastStartUptimeMs
+            val fastCancel = elapsedMs < FAST_CANCEL_THRESHOLD_MS
             isListeningActive = false
+            isConnected = false
             if (isDestroyed || isPausedForSpeech) return
 
             if (isCapturingCommand) {
@@ -370,38 +389,46 @@ class WakeWordEngine(
                 }
                 if (wakeEnabled) {
                     onStateChange("WAKE_WORD", msg)
-                    scheduleStart(RESTART_DELAY_NORMAL_MS + 250L)
+                    scheduleStart(computeBackoffMs(fastCancel))
                 } else {
                     onStateChange("ERROR", msg)
                 }
                 return
             }
 
-            // Wake-word mode: quietly restart with adaptive backoff on normal silence timeouts.
             if (wakeEnabled) {
-                if (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                ) {
-                    consecutiveErrors = 0
-                    scheduleStart(RESTART_DELAY_NORMAL_MS)
-                } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                    wakeEnabled = false
-                    onStateChange("ERROR", "Microphone permission denied.")
-                } else {
-                    consecutiveErrors++
-                    // Recreate recognizer if it gets wedged (busy/client error).
-                    if (error == SpeechRecognizer.ERROR_CLIENT ||
-                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                    ) {
-                        try {
-                            recognizer?.destroy()
-                        } catch (_: Exception) {
-                            // Ignore.
-                        }
-                        recognizer = null
+                when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        wakeEnabled = false
+                        onStateChange("ERROR", "Microphone permission denied.")
                     }
-                    scheduleStart(computeBackoffMs())
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                        if (fastCancel) {
+                            // Katniss cancelled immediately (e.g. remote mic disconnected).
+                            consecutiveErrors++
+                            destroyRecognizerQuietly()
+                            scheduleStart(computeBackoffMs(fastCancel = true))
+                        } else {
+                            consecutiveErrors = 0
+                            scheduleStart(RESTART_DELAY_NORMAL_MS)
+                        }
+                    }
+                    SpeechRecognizer.ERROR_CLIENT,
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                    SpeechRecognizer.ERROR_SERVER,
+                    SpeechRecognizer.ERROR_NETWORK -> {
+                        consecutiveErrors++
+                        destroyRecognizerQuietly()
+                        scheduleStart(computeBackoffMs(fastCancel = true))
+                    }
+                    else -> {
+                        consecutiveErrors++
+                        scheduleStart(computeBackoffMs(fastCancel = true))
+                    }
                 }
+            } else {
+                onStateChange("IDLE", "Ready")
             }
         }
 
@@ -421,7 +448,6 @@ class WakeWordEngine(
                 for (candidate in matches) {
                     val trailing = extractTrailingCommand(candidate)
                     if (trailing != null && trailing.isEmpty()) {
-                        // Immediate chime + command window on standalone wake word partial hit.
                         handleWakeHit("")
                         return
                     }
@@ -431,6 +457,7 @@ class WakeWordEngine(
 
         override fun onResults(results: Bundle?) {
             isListeningActive = false
+            isConnected = false
             if (isDestroyed || isPausedForSpeech) return
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?: emptyList()

@@ -232,6 +232,39 @@ class SkydiveTvService : Service(), TextToSpeech.OnInitListener {
 
     fun isWakeWordActive(): Boolean = wakeEngine?.isWakeEnabled() == true
 
+    fun pauseForExternalVoice() {
+        cancelPendingWakeResume()
+        wakeEngine?.pauseForExternalVoice()
+        emitState("LISTENING", lastUserText, "Listening...")
+    }
+
+    fun resumeAfterExternalVoice(delayMs: Long = 550L) {
+        if (isWakeWordActive()) {
+            scheduleWakeResume(delayMs)
+        } else {
+            emitState("IDLE", lastUserText, "Ready")
+        }
+    }
+
+    fun getLiveSnapshot(): LiveSnapshot {
+        val wakeOn = isWakeWordActive()
+        val safeState = if (currentState == "WAKE_WORD" && !wakeOn) "IDLE" else currentState
+        val safeReply = if (currentState == "WAKE_WORD" && !wakeOn) "Ready" else lastReplyText
+        return LiveSnapshot(
+            state = safeState,
+            userText = lastUserText,
+            replyText = safeReply,
+            wakeEnabled = wakeOn
+        )
+    }
+
+    data class LiveSnapshot(
+        val state: String,
+        val userText: String,
+        val replyText: String,
+        val wakeEnabled: Boolean
+    )
+
     fun setWakeWordEnabled(enabled: Boolean): Boolean {
         if (enabled && !hasMicPermission()) {
             setWakeWordPrefEnabled(this, false)
@@ -362,9 +395,15 @@ class SkydiveTvService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun emitState(state: String, userText: String, replyText: String) {
-        currentState = state.uppercase()
+        val wakeOn = isWakeWordActive()
+        val requested = state.uppercase()
+        // Never allow WAKE_WORD state to leak when Wake Word is OFF (single source of truth).
+        val effectiveState = if (requested == "WAKE_WORD" && !wakeOn) "IDLE" else requested
+        val effectiveReply = if (requested == "WAKE_WORD" && !wakeOn) "Ready" else replyText
+
+        currentState = effectiveState
         lastUserText = userText
-        lastReplyText = replyText
+        lastReplyText = effectiveReply
 
         val hudState = when (currentState) {
             "WAKE_WORD" -> "wake_word"
@@ -374,14 +413,14 @@ class SkydiveTvService : Service(), TextToSpeech.OnInitListener {
             "ERROR" -> "error"
             else -> "ready"
         }
-        TvOverlayHud.postState(this, hudState, replyText)
+        TvOverlayHud.postState(this, hudState, effectiveReply)
 
         val broadcast = Intent(ACTION_STATE_UPDATE).apply {
             setPackage(packageName)
             putExtra(EXTRA_STATE, currentState)
             putExtra(EXTRA_USER_TEXT, lastUserText)
             putExtra(EXTRA_REPLY_TEXT, lastReplyText)
-            putExtra(EXTRA_WAKE_ENABLED, isWakeWordActive())
+            putExtra(EXTRA_WAKE_ENABLED, wakeOn)
         }
         sendBroadcast(broadcast)
     }
