@@ -1,5 +1,7 @@
 package com.skydive.tv
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -13,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -20,9 +23,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Minimal, non-focusable bottom-corner pill overlay for Android TV / Google TV.
- * Displays listening / speaking / status state without interrupting video playback
- * or stealing D-pad focus from the remote.
+ * Minimal, non-focusable bottom-right frosted pill overlay for Android TV / Google TV.
+ * Displays Ready / Listening... / Thinking... / short reply without interrupting video
+ * playback or stealing D-pad focus from YouTube, Netflix, or Home.
  */
 class TvOverlayHud : Service() {
 
@@ -32,6 +35,7 @@ class TvOverlayHud : Service() {
     private var statusText: TextView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var autoHideRunnable: Runnable? = null
+    private var dotPulseAnimator: ObjectAnimator? = null
 
     companion object {
         const val ACTION_UPDATE_HUD = "com.skydive.tv.UPDATE_HUD"
@@ -78,7 +82,7 @@ class TvOverlayHud : Service() {
         }
 
         createPillView()
-        updateHud("idle", "Skydive TV Ready")
+        updateHud("ready", "Ready")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -87,6 +91,7 @@ class TvOverlayHud : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        stopDotPulse()
         autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         try {
             unregisterReceiver(hudReceiver)
@@ -115,10 +120,11 @@ class TvOverlayHud : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 999f
-                setColor(Color.parseColor("#CC0A101D"))
-                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#4438BDF8"))
+                setColor(Color.parseColor("#D909101D"))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#5538BDF8"))
             }
-            alpha = 0.92f
+            elevation = 10 * density
+            alpha = 0.94f
         }
 
         val dot = View(this).apply {
@@ -132,11 +138,13 @@ class TvOverlayHud : Service() {
         }
 
         val label = TextView(this).apply {
-            text = "Skydive TV"
+            text = "Ready"
             textSize = 14f
             setTextColor(Color.parseColor("#F1F5F9"))
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = (320 * density).toInt()
         }
 
         pill.addView(dot)
@@ -170,30 +178,71 @@ class TvOverlayHud : Service() {
     private fun updateHud(state: String, text: String) {
         mainHandler.post {
             val pill = rootPill ?: return@post
+            val normalized = state.lowercase()
             val dotBg = statusDot?.background as? GradientDrawable
-            val colorHex = when (state.lowercase()) {
-                "listening" -> "#22D3EE"
-                "speaking", "working" -> "#818CF8"
-                "error" -> "#FB7185"
-                "hidden", "sleeping" -> "#475569"
-                else -> "#38BDF8"
+            val pillBg = pill.background as? GradientDrawable
+            val density = resources.displayMetrics.density
+
+            val (dotHex, strokeHex, defaultText) = when (normalized) {
+                "wake_word" -> Triple("#38BDF8", "#6638BDF8", "Wake Word Ready")
+                "listening" -> Triple("#22D3EE", "#9922D3EE", "Listening...")
+                "thinking", "working" -> Triple("#818CF8", "#88818CF8", "Thinking...")
+                "speaking" -> Triple("#34D399", "#7734D399", "Speaking")
+                "error" -> Triple("#FB7185", "#88FB7185", "Error")
+                "hidden", "sleeping" -> Triple("#475569", "#33475569", "")
+                else -> Triple("#38BDF8", "#5538BDF8", "Ready")
             }
-            dotBg?.setColor(Color.parseColor(colorHex))
-            statusText?.text = text.ifBlank { "Skydive TV" }
+
+            dotBg?.setColor(Color.parseColor(dotHex))
+            pillBg?.setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
+            val trimmed = text.trim()
+            val display = if (trimmed.isNotEmpty()) trimmed.take(72) else defaultText
+            statusText?.text = display.ifBlank { "Ready" }
+
+            if (normalized == "listening" || normalized == "thinking" || normalized == "working") {
+                startDotPulse()
+            } else {
+                stopDotPulse()
+            }
 
             autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
-            if (state.lowercase() == "hidden" || state.lowercase() == "sleeping") {
+            if (normalized == "hidden" || normalized == "sleeping") {
                 pill.animate().alpha(0f).setDuration(220).start()
             } else {
-                pill.animate().alpha(0.92f).setDuration(180).start()
-                if (state.lowercase() != "listening" && state.lowercase() != "working") {
+                pill.animate().alpha(0.95f).setDuration(180).start()
+                if (normalized != "listening" && normalized != "thinking" &&
+                    normalized != "working" && normalized != "wake_word"
+                ) {
                     val hide = Runnable {
-                        pill.animate().alpha(0.45f).setDuration(350).start()
+                        pill.animate().alpha(0.58f).setDuration(350).start()
                     }
                     autoHideRunnable = hide
-                    mainHandler.postDelayed(hide, 3500L)
+                    mainHandler.postDelayed(hide, 4200L)
+                } else if (normalized == "wake_word") {
+                    val dim = Runnable {
+                        pill.animate().alpha(0.76f).setDuration(350).start()
+                    }
+                    autoHideRunnable = dim
+                    mainHandler.postDelayed(dim, 3200L)
                 }
             }
         }
+    }
+
+    private fun startDotPulse() {
+        val dot = statusDot ?: return
+        if (dotPulseAnimator?.isRunning == true) return
+        dotPulseAnimator = ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.3f).apply {
+            duration = 650L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            start()
+        }
+    }
+
+    private fun stopDotPulse() {
+        dotPulseAnimator?.cancel()
+        dotPulseAnimator = null
+        statusDot?.alpha = 1f
     }
 }
