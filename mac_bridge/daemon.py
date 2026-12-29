@@ -19,7 +19,11 @@ import threading
 import time
 from typing import Any, Set
 
-import Quartz
+try:
+    import Quartz
+except Exception:
+    Quartz = None
+
 import websockets
 from websockets.asyncio.server import ServerConnection
 
@@ -73,18 +77,21 @@ KEY_CODES: dict[str, int] = {
     "forwarddelete": 117,
 }
 
-MODIFIER_FLAGS: dict[str, int] = {
-    "command": Quartz.kCGEventFlagMaskCommand,
-    "cmd": Quartz.kCGEventFlagMaskCommand,
-    "super": Quartz.kCGEventFlagMaskCommand,
-    "meta": Quartz.kCGEventFlagMaskCommand,
-    "shift": Quartz.kCGEventFlagMaskShift,
-    "option": Quartz.kCGEventFlagMaskAlternate,
-    "alt": Quartz.kCGEventFlagMaskAlternate,
-    "opt": Quartz.kCGEventFlagMaskAlternate,
-    "control": Quartz.kCGEventFlagMaskControl,
-    "ctrl": Quartz.kCGEventFlagMaskControl,
-}
+if Quartz is not None:
+    MODIFIER_FLAGS: dict[str, int] = {
+        "command": Quartz.kCGEventFlagMaskCommand,
+        "cmd": Quartz.kCGEventFlagMaskCommand,
+        "super": Quartz.kCGEventFlagMaskCommand,
+        "meta": Quartz.kCGEventFlagMaskCommand,
+        "shift": Quartz.kCGEventFlagMaskShift,
+        "option": Quartz.kCGEventFlagMaskAlternate,
+        "alt": Quartz.kCGEventFlagMaskAlternate,
+        "opt": Quartz.kCGEventFlagMaskAlternate,
+        "control": Quartz.kCGEventFlagMaskControl,
+        "ctrl": Quartz.kCGEventFlagMaskControl,
+    }
+else:
+    MODIFIER_FLAGS = {}
 
 MODIFIER_KEY_CODES: dict[str, int] = {
     "command": 55, "cmd": 55, "super": 55, "meta": 55,
@@ -2699,15 +2706,21 @@ class BridgeServer:
 
     async def serve(self) -> None:
         self.loop = asyncio.get_running_loop()
-        bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-        log.info(
-            "Primary display logical bounds: %.0fx%.0f at (%.0f, %.0f)",
-            bounds.size.width,
-            bounds.size.height,
-            bounds.origin.x,
-            bounds.origin.y,
-        )
-        self._start_global_esc_listener()
+        if Quartz is not None:
+            bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+            log.info(
+                "Primary display logical bounds: %.0fx%.0f at (%.0f, %.0f)",
+                bounds.size.width,
+                bounds.size.height,
+                bounds.origin.x,
+                bounds.origin.y,
+            )
+            self._start_global_esc_listener()
+        else:
+            log.warning(
+                "pyobjc-framework-Quartz is not installed; WebSocket bridge running in degraded mode "
+                "(install pyobjc-framework-Quartz for native clicks/hotkeys/overlays)."
+            )
         # Continuously track last_target_app (non-Skydive frontmost app) in the background.
         def _poll_frontmost() -> None:
             while not self._tap_stop_event.is_set():

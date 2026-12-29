@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
@@ -271,6 +271,24 @@ export function HealthSetupPanel({
   const [enrolling, setEnrolling] = useState(false);
   const [clipIndex, setClipIndex] = useState(0);
   const [enrollError, setEnrollError] = useState<string | null>(null);
+  const [nativeBridgeError, setNativeBridgeError] = useState<string | null>(null);
+
+  const checkNativeBridge = async () => {
+    try {
+      const status = await window.skydiveBridge?.getStatus();
+      setNativeBridgeError(status?.error ?? null);
+    } catch {
+      setNativeBridgeError(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!macBridgeConnected) {
+      void checkNativeBridge();
+    } else {
+      setNativeBridgeError(null);
+    }
+  }, [macBridgeConnected]);
 
   const handleEnrollVoice = async () => {
     setEnrollError(null);
@@ -321,13 +339,26 @@ export function HealthSetupPanel({
         </div>
         <button
           type="button"
-          onClick={onRefreshHealth}
+          onClick={() => {
+            onRefreshHealth();
+            void checkNativeBridge();
+          }}
           className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/[0.12] bg-white/[0.05] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.1] cursor-pointer"
         >
           <RefreshCw className="h-3 w-3" />
           Re-check
         </button>
       </div>
+
+      {!macBridgeConnected && nativeBridgeError && (
+        <div
+          role="status"
+          className="rounded-2xl border border-amber-400/35 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-100"
+        >
+          <span className="font-semibold text-amber-300">Bridge Diagnostic: </span>
+          <span className="font-mono text-[11px]">{nativeBridgeError}</span>
+        </div>
+      )}
 
       {/* Metrics Strip */}
       <div className="grid grid-cols-3 gap-3">

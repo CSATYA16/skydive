@@ -235,6 +235,9 @@ declare global {
       onUpdateAvailable: (cb: (info: UpdateInfo) => void) => () => void;
       onProgress: (cb: (pct: number) => void) => () => void;
     };
+    skydiveBridge?: {
+      getStatus: () => Promise<{ state: string; error: string | null; running: boolean }>;
+    };
   }
 }
 
@@ -1587,6 +1590,10 @@ export default function App() {
         const ws = wsRef.current;
         wsRef.current = null;
         try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: "stop" }));
           }
@@ -1664,7 +1671,8 @@ export default function App() {
         audioEngineRef.current?.setMuted(true);
       }
 
-      // Create/resume both AudioContexts synchronously within the user gesture for Chrome autoplay policy.
+      // Reset playback queue cleanly and resume AudioContexts synchronously on user gesture.
+      audioEngineRef.current?.resetPlaybackQueue();
       audioEngineRef.current?.ensureOutputContext();
       if (!overrides?.startMuted && !isMicMutedRef.current) {
         audioEngineRef.current?.ensureInputContext();

@@ -266,7 +266,9 @@ export class LiveAudioEngine {
   }
 
   /**
-   * Stream incoming 24 kHz PCM chunks straight into Web Audio playback with zero pre-buffering.
+   * Stream incoming 24 kHz PCM chunks seamlessly back-to-back into Web Audio playback.
+   * - First chunk of a turn (or after an underrun) gets a tiny 20 ms jitter cushion.
+   * - Subsequent bursting chunks chain strictly at nextStartTime so they never overlap.
    */
   public playPcm24k(base64: string): void {
     if (this.speakerMuted) return;
@@ -283,20 +285,27 @@ export class LiveAudioEngine {
     source.buffer = audioBuffer;
     source.connect(ctx.destination);
 
-    // Zero pre-buffering: play first chunk immediately and clamp excess buffer drift (>350ms).
     const now = ctx.currentTime;
-    const startAt =
-      this.nextStartTime < now || this.nextStartTime - now > 0.35
-        ? now
-        : this.nextStartTime;
+    const isFreshTurn = this.activeSources.size === 0 || this.nextStartTime < now;
+    const startAt = isFreshTurn ? now + 0.02 : this.nextStartTime;
     this.nextStartTime = startAt + audioBuffer.duration;
 
     this.activeSources.add(source);
     source.onended = () => {
       this.activeSources.delete(source);
+      if (this.activeSources.size === 0 && this.outputCtx) {
+        this.nextStartTime = this.outputCtx.currentTime;
+      }
     };
 
     source.start(startAt);
+  }
+
+  /**
+   * Reset the playback queue cleanly before a new Live session or turn.
+   */
+  public resetPlaybackQueue(): void {
+    this.interruptPlayback();
   }
 
   /**

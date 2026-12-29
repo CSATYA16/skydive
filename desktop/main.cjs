@@ -92,11 +92,30 @@ function waitForHealth(port, timeoutMs = 15000) {
   });
 }
 
+let lastBridgeError = null;
+let bridgeBootstrapState = "idle"; // "idle" | "bootstrapping" | "ready" | "error"
+
+function hasRequiredMacModules(pyBin) {
+  try {
+    const res = spawnSync(
+      pyBin,
+      ["-c", "import Quartz, websockets"],
+      { stdio: "pipe", timeout: 4000, encoding: "utf8" },
+    );
+    if (res.status === 0) return { ok: true, missing: null };
+    const stderr = String(res.stderr || res.stdout || "").trim();
+    return { ok: false, missing: stderr.split("\n").pop() || "Missing Quartz/websockets" };
+  } catch (err) {
+    return { ok: false, missing: err?.message || "Python check failed" };
+  }
+}
+
 function resolvePythonBin(bridgeDir) {
   if (process.platform === "win32") {
     const winCandidates = [
       path.join(bridgeDir, ".venv", "Scripts", "python.exe"),
       path.join(bridgeDir, "venv", "Scripts", "python.exe"),
+      path.join(os.homedir(), ".skydive", "venv", "Scripts", "python.exe"),
       "python",
       "py",
     ];
@@ -108,9 +127,10 @@ function resolvePythonBin(bridgeDir) {
     return "python";
   }
 
+  // Exact macOS resolution order: bundled venv -> ~/.skydive/venv -> system python3.
   const candidates = [
     path.join(bridgeDir, ".venv", "bin", "python"),
-    path.join(bridgeDir, ".venv", "bin", "python3"),
+    path.join(os.homedir(), ".skydive", "venv", "bin", "python"),
     "/opt/homebrew/bin/python3",
     "/usr/local/bin/python3",
     "python3",
@@ -123,18 +143,10 @@ function resolvePythonBin(bridgeDir) {
   return "python3";
 }
 
-function spawnDaemon() {
-  const bridgeFolder = process.platform === "win32" ? "win_bridge" : "mac_bridge";
-  const bridgeLabel = process.platform === "win32" ? "Windows Bridge" : "Mac Bridge";
-  const bridgeDir = path.join(getResourcesRoot(), bridgeFolder);
-  const daemonPath = path.join(bridgeDir, "daemon.py");
-  if (!fs.existsSync(daemonPath)) {
-    console.warn(`[desktop] ${bridgeFolder}/daemon.py not found at`, daemonPath);
-    return;
-  }
-
-  const pyBin = resolvePythonBin(bridgeDir);
+function launchDaemonWithPython(pyBin, bridgeDir, daemonPath, bridgeLabel) {
   console.log(`[desktop] Starting ${bridgeLabel} daemon:`, pyBin, daemonPath);
+  lastBridgeError = null;
+  bridgeBootstrapState = "ready";
   daemonProc = spawn(pyBin, [daemonPath], {
     cwd: bridgeDir,
     env: {
@@ -145,11 +157,109 @@ function spawnDaemon() {
   });
 
   daemonProc.stdout.on("data", (d) => process.stdout.write(`[daemon] ${d}`));
-  daemonProc.stderr.on("data", (d) => process.stderr.write(`[daemon] ${d}`));
+  daemonProc.stderr.on("data", (d) => {
+    const text = String(d);
+    process.stderr.write(`[daemon] ${text}`);
+    const match = text.match(/(ModuleNotFoundError:.*|ImportError:.*|Error:.*)/);
+    if (match) {
+      lastBridgeError = match[1].trim();
+    }
+  });
   daemonProc.on("exit", (code, sig) => {
     console.log(`[desktop] ${bridgeLabel} exited (code=${code}, signal=${sig})`);
+    if (code && code !== 0 && !isQuitting && !lastBridgeError) {
+      lastBridgeError = `${bridgeLabel} exited with code ${code}`;
+    }
     daemonProc = null;
   });
+}
+
+function bootstrapUserVenvAndSpawn(basePython, bridgeDir, daemonPath, bridgeLabel) {
+  const venvDir = path.join(os.homedir(), ".skydive", "venv");
+  const venvPython = path.join(venvDir, "bin", "python");
+  bridgeBootstrapState = "bootstrapping";
+  lastBridgeError = "Installing macOS bridge dependencies into ~/.skydive/venv (first run)…";
+  console.log("[desktop] Bootstrapping ~/.skydive/venv using", basePython);
+
+  const reqFile = path.join(bridgeDir, "requirements.txt");
+  const installArgs = fs.existsSync(reqFile)
+    ? [
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "websockets>=14.0",
+        "pyobjc-framework-Quartz>=10.0",
+        "pyobjc-framework-ApplicationServices>=10.0",
+        "pyobjc-framework-Vision>=10.0",
+      ]
+    : [
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "websockets>=14.0",
+        "pyobjc-framework-Quartz>=10.0",
+        "pyobjc-framework-ApplicationServices>=10.0",
+        "pyobjc-framework-Vision>=10.0",
+      ];
+
+  const mkVenv = spawn(basePython, ["-m", "venv", venvDir], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  mkVenv.on("exit", (code) => {
+    if (isQuitting) return;
+    if (code !== 0 || !fs.existsSync(venvPython)) {
+      bridgeBootstrapState = "error";
+      lastBridgeError = `Could not create ~/.skydive/venv (exit ${code}). Run: pip3 install websockets pyobjc-framework-Quartz`;
+      return;
+    }
+    const pip = spawn(venvPython, installArgs, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    pip.stderr.on("data", (d) => process.stderr.write(`[venv-pip] ${d}`));
+    pip.on("exit", (pipCode) => {
+      if (isQuitting) return;
+      if (pipCode !== 0) {
+        bridgeBootstrapState = "error";
+        lastBridgeError = "Failed installing macOS dependencies into ~/.skydive/venv.";
+        return;
+      }
+      launchDaemonWithPython(venvPython, bridgeDir, daemonPath, bridgeLabel);
+    });
+  });
+}
+
+function spawnDaemon() {
+  const bridgeFolder = process.platform === "win32" ? "win_bridge" : "mac_bridge";
+  const bridgeLabel = process.platform === "win32" ? "Windows Bridge" : "Mac Bridge";
+  const bridgeDir = path.join(getResourcesRoot(), bridgeFolder);
+  const daemonPath = path.join(bridgeDir, "daemon.py");
+  if (!fs.existsSync(daemonPath)) {
+    lastBridgeError = `${bridgeFolder}/daemon.py not found at ${daemonPath}`;
+    bridgeBootstrapState = "error";
+    console.warn(`[desktop] ${lastBridgeError}`);
+    return;
+  }
+
+  const pyBin = resolvePythonBin(bridgeDir);
+  if (process.platform === "darwin") {
+    const check = hasRequiredMacModules(pyBin);
+    if (!check.ok) {
+      console.warn(`[desktop] ${pyBin} missing required modules (${check.missing})`);
+      // If a user venv already exists but is broken or missing deps, re-install into it.
+      const basePy =
+        fs.existsSync("/opt/homebrew/bin/python3")
+          ? "/opt/homebrew/bin/python3"
+          : fs.existsSync("/usr/local/bin/python3")
+            ? "/usr/local/bin/python3"
+            : "python3";
+      bootstrapUserVenvAndSpawn(basePy, bridgeDir, daemonPath, bridgeLabel);
+      return;
+    }
+  }
+
+  launchDaemonWithPython(pyBin, bridgeDir, daemonPath, bridgeLabel);
 }
 
 function spawnServer(port) {
@@ -670,6 +780,12 @@ async function runInteractiveUpdateCheck() {
 }
 
 function registerUpdaterIpc() {
+  ipcMain.handle("bridge:status", async () => ({
+    state: bridgeBootstrapState,
+    error: lastBridgeError,
+    running: Boolean(daemonProc && daemonProc.exitCode === null),
+  }));
+
   ipcMain.handle("updater:check", async () => {
     const res = await checkForUpdates(app.getVersion(), getAppRoot());
     if (res.updateAvailable) latestUpdateInfo = res;

@@ -16,3 +16,7 @@ contextBridge.exposeInMainWorld("skydiveUpdater", {
     return () => ipcRenderer.removeListener("updater:progress", listener);
   },
 });
+
+contextBridge.exposeInMainWorld("skydiveBridge", {
+  getStatus: () => ipcRenderer.invoke("bridge:status"),
+});
