@@ -2186,6 +2186,29 @@ class BridgeServer:
                 await ws.send(json.dumps({"id": call_id, "status": "executed", "data": st}))
                 return
 
+            if tool == "voice_lock_verify":
+                if self.voice_lock is None:
+                    raise RuntimeError("VoiceLock is unavailable.")
+                from voice_lock import decode_pcm16_base64
+
+                b64_sample = str(args.get("sample") or "").strip()
+                if not b64_sample:
+                    raise ValueError("voice_lock_verify requires a base64 PCM16 'sample'.")
+                pcm = decode_pcm16_base64(b64_sample)
+                thr = args.get("threshold")
+                thr_val = float(thr) if isinstance(thr, (int, float)) else None
+                res = await asyncio.to_thread(self.voice_lock.verify_speaker, pcm, thr_val)
+                await ws.send(json.dumps({"id": call_id, "status": "executed", "data": res}))
+                return
+
+            if tool == "voice_lock_set_threshold":
+                if self.voice_lock is None:
+                    raise RuntimeError("VoiceLock is unavailable.")
+                thr = float(args.get("threshold", 0.65))
+                st = await asyncio.to_thread(self.voice_lock.set_threshold, thr)
+                await ws.send(json.dumps({"id": call_id, "status": "executed", "data": st}))
+                return
+
             if tool == "voice_lock_toggle":
                 if self.voice_lock is None:
                     raise RuntimeError("VoiceLock is unavailable.")
@@ -2194,7 +2217,7 @@ class BridgeServer:
                 await ws.send(json.dumps({"id": call_id, "status": "executed", "data": st}))
                 return
 
-            if tool == "voice_lock_clear":
+            if tool in ("voice_lock_clear", "voice_lock_reset"):
                 if self.voice_lock is None:
                     raise RuntimeError("VoiceLock is unavailable.")
                 st = await asyncio.to_thread(self.voice_lock.clear_enrollment)

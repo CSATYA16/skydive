@@ -2474,6 +2474,26 @@ export default function App() {
             </button>
           )}
 
+          {/* Subtle Owner / Guest · Guide Only lock pill next to user profile pill */}
+          {voiceLockStatus?.enabled && (
+            <button
+              type="button"
+              data-testid="topbar-lock-pill"
+              onClick={() => setActiveView("health")}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium whitespace-nowrap shrink-0 backdrop-blur-md cursor-pointer ${
+                speakerVerification?.status === "guest"
+                  ? "border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/22"
+                  : "border-emerald-400/25 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/18"
+              }`}
+              title="Open Owner Lock settings"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              <span>
+                {speakerVerification?.status === "guest" ? "Guest · Guide Only" : "Owner"}
+              </span>
+            </button>
+          )}
+
           {/* Top-Right Liquid Glass Account Pill + Popover */}
           <div className="relative">
             <button
@@ -2737,6 +2757,7 @@ export default function App() {
                 permissions={macPermissions}
                 keyStatus={keyStatus}
                 voiceLockStatus={voiceLockStatus}
+                speakerStatus={speakerVerification?.status ?? null}
                 serverEnvConfigured={serverEnvConfigured}
                 onRefreshHealth={() => void refreshBridgeHealth()}
                 onOpenPermissionSettings={(pane) => {
@@ -2759,6 +2780,11 @@ export default function App() {
                   const next = await actionBridgeRef.current?.voiceLockToggle(enabled);
                   if (next) setVoiceLockStatus(next);
                   if (!enabled) setSpeakerVerification(null);
+                }}
+                onSetVoiceLockThreshold={async (threshold) => {
+                  setVoiceLockStatus((prev) => (prev ? { ...prev, threshold } : prev));
+                  const next = await actionBridgeRef.current?.voiceLockSetThreshold(threshold);
+                  if (next) setVoiceLockStatus(next);
                 }}
                 onClearVoiceLock={async () => {
                   const next = await actionBridgeRef.current?.voiceLockClear();

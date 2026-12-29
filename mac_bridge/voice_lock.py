@@ -14,17 +14,39 @@ import base64
 import json
 import os
 import threading
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
+USER_MODELS_DIR = Path.home() / ".skydive" / "models"
 SPEAKER_MODEL_DIR = Path(__file__).resolve().parent / "models" / "speaker"
 SPEAKER_MODEL_NAME = "nemo_en_speakerverification_speakernet.onnx"
-SPEAKER_MODEL_PATH = SPEAKER_MODEL_DIR / SPEAKER_MODEL_NAME
+SPEAKER_MODEL_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    f"speaker-recongition-models/{SPEAKER_MODEL_NAME}"
+)
+SPEAKER_MODEL_PATH = USER_MODELS_DIR / SPEAKER_MODEL_NAME
+LEGACY_SPEAKER_MODEL_PATH = SPEAKER_MODEL_DIR / SPEAKER_MODEL_NAME
 DEFAULT_STORE_PATH = Path.home() / ".skydive" / "owner_voiceprint.json"
-DEFAULT_THRESHOLD = 0.62
+DEFAULT_THRESHOLD = 0.65
 SAMPLE_RATE = 16000
+
+
+def resolve_or_download_model(preferred_path: Path) -> Path:
+    """Use preferred model path, fall back to cached local speaker dir, or download to ~/.skydive/models/."""
+    if preferred_path.is_file():
+        return preferred_path
+    if LEGACY_SPEAKER_MODEL_PATH.is_file():
+        return LEGACY_SPEAKER_MODEL_PATH
+    USER_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = USER_MODELS_DIR / SPEAKER_MODEL_NAME
+    if not dest.is_file():
+        tmp = dest.with_suffix(".tmp")
+        urllib.request.urlretrieve(SPEAKER_MODEL_URL, tmp)
+        tmp.replace(dest)
+    return dest
 
 
 def l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -87,6 +109,9 @@ class VoiceLock:
             try:
                 data = json.loads(self._store_path.read_text(encoding="utf-8"))
                 emb = data.get("embedding")
+                saved_thr = data.get("threshold")
+                if isinstance(saved_thr, (int, float)) and 0.30 <= float(saved_thr) <= 0.95:
+                    self._threshold = round(float(saved_thr), 2)
                 if isinstance(emb, list) and len(emb) > 0:
                     normed = l2_normalize(np.asarray(emb, dtype=np.float32))
                     if float(np.linalg.norm(normed)) > 0.5:
@@ -126,14 +151,15 @@ class VoiceLock:
         with self._lock:
             if self._extractor is not None:
                 return self._extractor
-            if not self._model_path.is_file():
+            model_file = resolve_or_download_model(self._model_path)
+            if not model_file.is_file():
                 raise FileNotFoundError(
-                    f"Speaker embedding model not found at {self._model_path}"
+                    f"Speaker embedding model not found at {model_file}"
                 )
             import sherpa_onnx
 
             cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                model=str(self._model_path),
+                model=str(model_file),
                 num_threads=2,
                 debug=False,
                 provider="cpu",
@@ -198,8 +224,18 @@ class VoiceLock:
         return {
             "matched": bool(matched),
             "score": score,
+            "threshold": eff_threshold,
             "status": "owner" if matched else "guest",
         }
+
+    def set_threshold(self, threshold: float) -> dict[str, Any]:
+        """Update and persist similarity threshold clamped cleanly within [0.30, 0.95]."""
+        clamped = round(max(0.30, min(0.95, float(threshold))), 2)
+        with self._lock:
+            self._threshold = clamped
+            if self._owner_embedding is not None or self._store_path.is_file():
+                self._save_store_locked()
+        return self.get_status()
 
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
         """Toggle Owner Lock ON/OFF (cannot enable when unenrolled)."""
@@ -237,6 +273,10 @@ class VoiceLock:
                 "enabled": bool(self._enabled and enrolled),
                 "sample_count": int(self._sample_count if enrolled else 0),
                 "threshold": self._threshold,
-                "model_available": self._extractor_fn is not None or self._model_path.is_file(),
+                "model_available": (
+                    self._extractor_fn is not None
+                    or self._model_path.is_file()
+                    or LEGACY_SPEAKER_MODEL_PATH.is_file()
+                ),
                 "store_path": str(self._store_path),
             }

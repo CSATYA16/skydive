@@ -591,14 +591,60 @@ class WindowsBridgeServer:
     def _voice_lock_status(self) -> dict[str, Any]:
         data = _load_json_store(VOICEPRINT_PATH, {})
         enrolled = isinstance(data.get("embedding"), list) and len(data["embedding"]) > 0
+        model_path = SKYDIVE_HOME / "models" / "nemo_en_speakerverification_speakernet.onnx"
         return {
             "enrolled": enrolled,
             "enabled": bool(data.get("enabled", False) and enrolled),
             "sample_count": int(data.get("sample_count", 0) if enrolled else 0),
-            "threshold": float(data.get("threshold", 0.62)),
-            "model_available": False,
+            "threshold": float(data.get("threshold", 0.65)),
+            "model_available": model_path.is_file(),
             "store_path": str(VOICEPRINT_PATH),
         }
+
+    def _ensure_win_speaker_extractor(self) -> Any:
+        import urllib.request
+
+        models_dir = SKYDIVE_HOME / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        model_name = "nemo_en_speakerverification_speakernet.onnx"
+        model_path = models_dir / model_name
+        if not model_path.is_file():
+            url = (
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                f"speaker-recongition-models/{model_name}"
+            )
+            tmp = model_path.with_suffix(".tmp")
+            urllib.request.urlretrieve(url, tmp)
+            tmp.replace(model_path)
+
+        import sherpa_onnx  # type: ignore
+
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(model_path),
+            num_threads=2,
+            debug=False,
+            provider="cpu",
+        )
+        return sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+
+    def _extract_win_embedding(self, b64_pcm16: str) -> list[float]:
+        import base64
+        import numpy as np  # type: ignore
+
+        raw = base64.b64decode(b64_pcm16)
+        usable = (len(raw) // 2) * 2
+        if usable < 12800:
+            raise ValueError("Audio clip is too short for voice verification.")
+        audio = np.frombuffer(raw[:usable], dtype="<i2").astype(np.float32) / 32768.0
+        extractor = self._ensure_win_speaker_extractor()
+        stream = extractor.create_stream()
+        stream.accept_waveform(sample_rate=16000, waveform=audio)
+        stream.input_finished()
+        vec = np.asarray(extractor.compute(stream), dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-8:
+            vec = vec / norm
+        return [round(float(x), 7) for x in vec.tolist()]
 
     async def handle_tool_call(self, ws: ServerConnection, data: dict[str, Any]) -> None:
         call_id = data.get("id")
@@ -665,9 +711,18 @@ class WindowsBridgeServer:
                     json.dumps({"id": call_id, "status": "executed", "data": self._voice_lock_status()})
                 )
                 return
-            if tool == "voice_lock_clear":
+            if tool in ("voice_lock_clear", "voice_lock_reset"):
                 if VOICEPRINT_PATH.is_file():
                     VOICEPRINT_PATH.unlink()
+                await ws.send(
+                    json.dumps({"id": call_id, "status": "executed", "data": self._voice_lock_status()})
+                )
+                return
+            if tool == "voice_lock_set_threshold":
+                store = _load_json_store(VOICEPRINT_PATH, {})
+                thr = round(max(0.30, min(0.95, float(args.get("threshold", 0.65)))), 2)
+                store["threshold"] = thr
+                _save_json_store(VOICEPRINT_PATH, store)
                 await ws.send(
                     json.dumps({"id": call_id, "status": "executed", "data": self._voice_lock_status()})
                 )
@@ -682,7 +737,59 @@ class WindowsBridgeServer:
                 )
                 return
             if tool == "voice_lock_enroll":
-                raise RuntimeError("Voice enrollment requires sherpa-onnx speaker model on Windows.")
+                raw_samples = args.get("samples")
+                if not isinstance(raw_samples, list) or not raw_samples:
+                    raise ValueError("voice_lock_enroll requires a non-empty 'samples' array.")
+                import numpy as np  # type: ignore
+
+                vecs = [await asyncio.to_thread(self._extract_win_embedding, str(b)) for b in raw_samples]
+                mean_vec = np.mean(np.asarray(vecs, dtype=np.float32), axis=0)
+                norm = float(np.linalg.norm(mean_vec))
+                if norm > 1e-8:
+                    mean_vec = mean_vec / norm
+                store = _load_json_store(VOICEPRINT_PATH, {})
+                store.update(
+                    {
+                        "version": 1,
+                        "enabled": True,
+                        "sample_count": len(vecs),
+                        "threshold": float(store.get("threshold", 0.65)),
+                        "embedding": [round(float(x), 7) for x in mean_vec.tolist()],
+                    }
+                )
+                _save_json_store(VOICEPRINT_PATH, store)
+                await self.emit_action_toast(True, "Owner voiceprint saved locally")
+                await ws.send(
+                    json.dumps({"id": call_id, "status": "executed", "data": self._voice_lock_status()})
+                )
+                return
+            if tool == "voice_lock_verify":
+                data = _load_json_store(VOICEPRINT_PATH, {})
+                owner_emb = data.get("embedding")
+                thr = float(args.get("threshold", data.get("threshold", 0.65)))
+                if not isinstance(owner_emb, list) or not owner_emb:
+                    res = {"matched": True, "score": 0.0, "threshold": thr, "status": "unenrolled"}
+                else:
+                    import numpy as np  # type: ignore
+
+                    b64_sample = str(args.get("sample") or "").strip()
+                    if not b64_sample:
+                        raise ValueError("voice_lock_verify requires a base64 PCM16 'sample'.")
+                    probe = np.asarray(
+                        await asyncio.to_thread(self._extract_win_embedding, b64_sample),
+                        dtype=np.float32,
+                    )
+                    owner_vec = np.asarray(owner_emb, dtype=np.float32)
+                    score = round(float(np.clip(np.dot(probe, owner_vec), -1.0, 1.0)), 4)
+                    matched = score >= thr
+                    res = {
+                        "matched": matched,
+                        "score": score,
+                        "threshold": thr,
+                        "status": "owner" if matched else "guest",
+                    }
+                await ws.send(json.dumps({"id": call_id, "status": "executed", "data": res}))
+                return
 
             if tool in ("annotate", "highlight", "circle", "point", "show_target"):
                 shape = str(args.get("shape", "circle"))

@@ -238,6 +238,7 @@ interface HealthSetupPanelProps {
   permissions: MacPermissionHealth | null;
   keyStatus: VaultKeyStatus | null;
   voiceLockStatus: VoiceLockStatus | null;
+  speakerStatus: "owner" | "guest" | "unenrolled" | null;
   serverEnvConfigured: boolean;
   onRefreshHealth: () => void;
   onOpenPermissionSettings: (pane: "accessibility" | "microphone" | "screen_recording") => void;
@@ -245,6 +246,7 @@ interface HealthSetupPanelProps {
   onDeleteKey: () => void;
   onEnrollVoice: (samplesBase64: string[]) => Promise<void>;
   onToggleVoiceLock: (enabled: boolean) => Promise<void>;
+  onSetVoiceLockThreshold: (threshold: number) => Promise<void>;
   onClearVoiceLock: () => Promise<void>;
 }
 
@@ -255,6 +257,7 @@ export function HealthSetupPanel({
   permissions,
   keyStatus,
   voiceLockStatus,
+  speakerStatus,
   serverEnvConfigured,
   onRefreshHealth,
   onOpenPermissionSettings,
@@ -262,6 +265,7 @@ export function HealthSetupPanel({
   onDeleteKey,
   onEnrollVoice,
   onToggleVoiceLock,
+  onSetVoiceLockThreshold,
   onClearVoiceLock,
 }: HealthSetupPanelProps) {
   const [enrolling, setEnrolling] = useState(false);
@@ -404,11 +408,33 @@ export function HealthSetupPanel({
               )}
             </div>
             <div>
-              <h3 className="text-sm font-semibold text-white">Owner Lock (Voice Biometrics)</h3>
-              <p className="text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-white">Owner Lock (Voice Biometrics)</h3>
+                <span
+                  data-testid="owner-lock-status-badge"
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    !voiceLockStatus?.enrolled
+                      ? "bg-white/[0.08] text-slate-300"
+                      : voiceLockStatus.enabled && speakerStatus === "guest"
+                        ? "bg-amber-500/20 text-amber-200 ring-1 ring-inset ring-amber-400/35"
+                        : voiceLockStatus.enabled
+                          ? "bg-emerald-500/18 text-emerald-200 ring-1 ring-inset ring-emerald-400/30"
+                          : "bg-cyan-500/15 text-cyan-200"
+                  }`}
+                >
+                  {!voiceLockStatus?.enrolled
+                    ? "Not Enrolled"
+                    : voiceLockStatus.enabled && speakerStatus === "guest"
+                      ? "Guest · Guide Only"
+                      : voiceLockStatus.enabled
+                        ? "Active · Owner Verified"
+                        : "Enrolled · Lock OFF"}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-400">
                 {voiceLockStatus?.enrolled
                   ? `Local voiceprint saved (${voiceLockStatus.sample_count} clips) · Never uploaded`
-                  : "Enroll 3 short phrases to restrict sensitive Mac actions to your voice."}
+                  : "Enroll 3 short phrases to restrict sensitive actions to your voice."}
               </p>
             </div>
           </div>
@@ -475,6 +501,34 @@ export function HealthSetupPanel({
               {enrolling && <Loader2 className="h-3 w-3 animate-spin" />}
               <span>{voiceLockStatus?.enrolled ? "Re-enroll" : "Enroll My Voice"}</span>
             </button>
+          </div>
+        </div>
+
+        {/* Similarity Threshold Slider (default 0.65) */}
+        <div className="flex items-center justify-between gap-4 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2">
+          <div className="min-w-0">
+            <span className="text-[11px] font-medium text-slate-300">
+              Similarity Threshold
+            </span>
+            <p className="text-[10px] text-slate-500">
+              Higher = stricter owner matching (default 0.65)
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <input
+              type="range"
+              min="0.45"
+              max="0.85"
+              step="0.01"
+              disabled={!macBridgeConnected}
+              value={voiceLockStatus?.threshold ?? 0.65}
+              onChange={(e) => void onSetVoiceLockThreshold(Number(e.target.value))}
+              aria-label="Voice lock similarity threshold"
+              className="w-24 accent-cyan-400 cursor-pointer disabled:opacity-40"
+            />
+            <span className="w-9 text-right font-mono text-[11px] font-semibold text-cyan-200 tabular-nums">
+              {(voiceLockStatus?.threshold ?? 0.65).toFixed(2)}
+            </span>
           </div>
         </div>
 

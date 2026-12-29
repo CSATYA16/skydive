@@ -305,7 +305,25 @@ export class ActionBridge {
   }
 
   public async voiceLockClear(): Promise<VoiceLockStatus | null> {
-    const res = await this.callBridgeRpc("voice_lock_clear", {});
+    const res = await this.callBridgeRpc("voice_lock_reset", {});
+    if (res.error || !res.data) return null;
+    return res.data as unknown as VoiceLockStatus;
+  }
+
+  public async voiceLockVerify(
+    sampleBase64: string,
+    threshold?: number,
+  ): Promise<SpeakerVerificationResult | null> {
+    const res = await this.callBridgeRpc("voice_lock_verify", {
+      sample: sampleBase64,
+      ...(typeof threshold === "number" ? { threshold } : {}),
+    });
+    if (res.error || !res.data) return null;
+    return res.data as unknown as SpeakerVerificationResult;
+  }
+
+  public async voiceLockSetThreshold(threshold: number): Promise<VoiceLockStatus | null> {
+    const res = await this.callBridgeRpc("voice_lock_set_threshold", { threshold });
     if (res.error || !res.data) return null;
     return res.data as unknown as VoiceLockStatus;
   }
