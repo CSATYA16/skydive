@@ -293,7 +293,8 @@ class SkydiveTvService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun cancelVoiceCommand() {
-        wakeEngine?.cancelActiveCapture()
+        wakeEngine?.pauseForExternalVoice()
+        resumeAfterExternalVoice(450L)
     }
 
     fun speak(text: String, resumeWakeAfter: Boolean = false) {
